@@ -1,0 +1,28 @@
+namespace ccsync
+
+/// What kind of refusal a [[Fault]] is. `diff` retries past `.Secret`; nothing else looks.
+@derive(Copy, Eq, Show)
+pub enum FaultKind {
+    General
+    Secret
+}
+
+/// The one failure every ccsync operation raises: a message ready to print after `error: `.
+@derive(Eq, Show)
+pub struct Fault {
+    pub msg: str
+    pub kind: FaultKind = .General
+}
+
+pub fn fault(msg: str) -> Fault { Fault { msg: msg.clone() } }
+
+pub fn secret_fault(rel: str, hint: str) -> Fault {
+    Fault {
+        msg: "potential secret detected in $rel: $hint\n  re-run with --allow-secrets to include it anyway",
+        kind: .Secret,
+    }
+}
+
+pub fn integrity_fault(what: str) -> Fault {
+    fault("staged snapshot failed integrity check: $what\n  the snapshot may be corrupt or tampered with; re-run `ccsync pull` or re-create it")
+}

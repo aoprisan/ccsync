@@ -1,0 +1,331 @@
+/// Git transport, through the system `git`, so it uses whatever credentials the user already has.
+/// Each machine owns `machines/<id>/` in the sync repo; the history doubles as versioning. A
+/// clone is cached in `<config>/ccsync/repo`, and is disposable.
+///
+/// Every public function takes the cache lock once, and none calls another.
+namespace ccsync.git
+
+pub const MACHINES: str = "machines"
+
+/// The machine an old root-level snapshot (from before `machines/`) is filed under.
+pub const LEGACY: str = "default"
+
+/// Every path is raw bytes: no line-ending conversion, filters, `$Id$` or re-encoding.
+const RAW_ATTRIBUTES: str = "* -text -filter -ident -working-tree-encoding\n"
+
+/// Committed at the repo root, so other clones treat files as opaque too.
+const ROOT_ATTRIBUTES: str = "* -text\n"
+
+/// A machine's snapshot in the cache.
+pub struct Subtree {
+    pub machine: str
+    pub dir: str
+}
+
+pub struct Commit {
+    pub hash: str
+    pub date: str
+    pub subject: str
+}
+
+/// How a refresh treats failures.
+@derive(Copy, Eq)
+priv enum Sync {
+    /// Reads: never serve a stale cache as if it were current.
+    Strict
+    /// Push: an unreachable remote is reported by the push itself.
+    BestEffort
+}
+
+/// The cache lock: `flock` on `repo.lock`, the same file the Rust ccsync locks.
+priv fn lock(p: ccsync.paths.Places) -> std.os.Fd needs { std.sys.Fs } fails { ccsync.Fault } {
+    let path = "${p.repo()}.lock"
+    ccsync.disk.make_parent(path)?
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate) catch {
+        std.sys.IoError { kind, .. } => fail ccsync.disk.io_fault("opening", path, kind)
+    }
+    std.sys.Fs.lock(fd, .Exclusive) catch {
+        std.sys.IoError { kind, .. } => { std.sys.Fs.close_quiet(move fd); fail ccsync.disk.io_fault("locking", path, kind) }
+    }
+    fd
+}
+
+priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Env } fails { ccsync.Fault } {
+    let cmd = std.sys.command("git")
+    // The URL comes from a person or a config: allow real transports only, so `ext::sh -c ...`
+    // can never run a command.
+    cmd.args = ["-c", "protocol.ext.allow=never"]
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = dir.clone()
+    let env: Vec<str> = ["GIT_ALLOW_PROTOCOL=ssh:https:http:file"]
+    for (key, value) in std.sys.Env.vars() {
+        // Set inside a git hook, the last three would point git at another repository.
+        if key != "GIT_ALLOW_PROTOCOL" && key != "GIT_DIR" && key != "GIT_WORK_TREE" && key != "GIT_INDEX_FILE" {
+            env.push("$key=$value")
+        }
+    }
+    cmd.env = .Some(env)
+    let shown = std.text.join(args, " ")
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => fail ccsync.fault("running `git $shown`: ${kind.message()}")
+    }
+    if !(out.status is .Code { code: 0 }) {
+        fail ccsync.fault("git command failed: git $shown: ${out.stderr.trim()}")
+    }
+    out.stdout
+}
+
+priv fn succeeds(dir: str, args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Env } {
+    (try git(dir, args)).is_ok()
+}
+
+/// Whether two URLs name one repo. `git clone ./r.git` records an absolute path, so local paths
+/// compare resolved; otherwise a relative remote would re-clone every time.
+priv fn same_remote(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a == b { return true }
+    match (try std.sys.Fs.resolve(a)) {
+        .Ok(x) => match (try std.sys.Fs.resolve(b)) {
+            .Ok(y) => x == y,
+            .Err(_) => false,
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Makes the cache a clone of `remote`, at its tip.
+priv fn ensure_clone(cache: str, remote: str, mode: Sync) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { ccsync.Fault } {
+    let dot_git = std.path.join(cache, ".git")
+    if ccsync.disk.exists(dot_git) {
+        let same = match (try git(cache, ["config", "--get", "remote.origin.url"])) {
+            .Ok(origin) => same_remote(origin.trim(), remote),
+            .Err(_) => false,
+        }
+        // Another remote's refs and history must not leak into this one, so start over.
+        if !same { ccsync.disk.remove_tree(cache)? }
+    }
+    if ccsync.disk.exists(dot_git) {
+        pin_attributes(cache)?
+        return align(cache, mode)?
+    }
+    ccsync.disk.make_parent(cache)?
+    // Check out only once the attributes are pinned, so the first checkout is byte-exact too.
+    let _ = git("", ["clone", "--no-checkout", "--", remote.clone(), cache.clone()])?
+    pin_attributes(cache)?
+    if succeeds(cache, ["rev-parse", "--verify", "--quiet", "HEAD"]) {
+        let _ = git(cache, ["reset", "--hard", "HEAD"])?
+    }
+}
+
+/// `.git/info/attributes` outranks every `.gitattributes`, including any inside a captured skill.
+priv fn pin_attributes(cache: str) needs { std.sys.Fs } fails { ccsync.Fault } {
+    ccsync.disk.put(std.path.join(cache, ".git/info/attributes"), std.bytes.of_str(RAW_ATTRIBUTES))?
+}
+
+/// Moves the cache to the remote's tip. Resetting rather than merging lets a cache that diverged
+/// (two machines pushing) always recover. A remote without commits leaves the cache alone.
+priv fn align(cache: str, mode: Sync) needs { std.sys.Process, std.sys.Env } fails { ccsync.Fault } {
+    let _ = git(cache, ["fetch", "--prune", "origin"]) catch {
+        e => {
+            if mode == .Strict { fail ccsync.fault("refreshing the repo cache from the remote: ${e.msg}") }
+            return
+        }
+    }
+    let branch = git(cache, ["symbolic-ref", "--short", "HEAD"]) catch { ccsync.Fault { .. } => return }
+    let tip = "origin/${branch.trim()}"
+    if !succeeds(cache, ["rev-parse", "--verify", tip.clone()]) { return }
+    let _ = git(cache, ["reset", "--hard", tip]) catch {
+        e => { if mode == .Strict { fail e }; "" }
+    }
+}
+
+/// Files an old root-level snapshot under `machines/default/`.
+priv fn migrate_legacy(cache: str) needs { std.sys.Fs } fails { ccsync.Fault } {
+    let old_manifest = std.path.join(cache, ccsync.manifest.NAME)
+    let old_data = std.path.join(cache, "data")
+    if !ccsync.disk.exists(old_manifest) { return }
+    let dir = std.path.join(cache, "$MACHINES/$LEGACY")
+    if ccsync.disk.exists(dir) {
+        // Already migrated once, so the root copy is stale.
+        ccsync.disk.remove_tree(old_manifest)?
+        if ccsync.disk.exists(old_data) { ccsync.disk.remove_tree(old_data)? }
+        return
+    }
+    ccsync.disk.make_dir(dir)?
+    ccsync.disk.rename(old_manifest, std.path.join(dir, ccsync.manifest.NAME))?
+    if ccsync.disk.exists(old_data) { ccsync.disk.rename(old_data, std.path.join(dir, "data"))? }
+}
+
+/// Copies the regular files of a snapshot (its manifest and `data/`) from one place to another.
+priv fn copy_snapshot(from: str, to: str) needs { std.sys.Fs } fails { ccsync.Fault } {
+    ccsync.disk.copy_file(std.path.join(from, ccsync.manifest.NAME), std.path.join(to, ccsync.manifest.NAME))?
+    let src = std.path.join(from, "data")
+    let dst = std.path.join(to, "data")
+    // Git doesn't store empty directories, and an empty snapshot still needs its `data/`.
+    ccsync.disk.make_dir(dst)?
+    if !(ccsync.disk.kind_at(src) is .Some(.Dir)) { return }
+    for n in ccsync.disk.walk(src)? {
+        if n.kind is .File { ccsync.disk.copy_file(std.path.join(src, n.rel), std.path.join(dst, n.rel))? }
+    }
+}
+
+/// Replaces this machine's subtree with the staged snapshot, so deletions travel, and commits if
+/// anything changed.
+priv fn overlay(cache: str, staging: str, machine: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { ccsync.Fault } {
+    // Git would turn a nested repository into an empty link: the files would vanish from the
+    // remote while the manifest still lists them.
+    for n in ccsync.disk.walk(std.path.join(staging, "data"))? {
+        if std.text.eq_ignore_ascii_case(ccsync.redact.leaf(n.rel), ".git") {
+            fail ccsync.fault("snapshot contains a nested git repository at `${n.rel}`, which git cannot store. Add it to `exclude` in the ccsync config and re-run `ccsync snapshot`")
+        }
+    }
+    let m = ccsync.manifest.read(staging)?
+    migrate_legacy(cache)?
+
+    let subtree = std.path.join(cache, "$MACHINES/$machine")
+    if ccsync.disk.exists(subtree) { ccsync.disk.remove_tree(subtree)? }
+    copy_snapshot(staging, subtree)?
+    ccsync.disk.put(std.path.join(cache, ".gitattributes"), std.bytes.of_str(ROOT_ATTRIBUTES))?
+
+    // A captured skill's `.gitignore`, or the user's global excludes, would silently drop files:
+    // an empty excludes file plus --force lets no ignore rule apply.
+    let excludes = std.path.join(cache, ".git/ccsync-empty-excludes")
+    ccsync.disk.put(excludes, [])?
+    let _ = git(cache, ["-c", "core.excludesFile=$excludes", "add", "-A", "--force"])?
+    if !git(cache, ["status", "--porcelain"])?.trim().is_empty() {
+        let stamp = std.time.format_rfc3339(std.sys.Clock.wall())
+        let _ = git(cache, [
+            "-c", "user.name=ccsync", "-c", "user.email=ccsync@localhost",
+            "commit", "--no-verify", "-m", "ccsync snapshot [$machine] $stamp",
+        ])?
+    }
+
+    // Whatever git might have refused or skipped, don't call an incomplete backup done.
+    let prefix = "$MACHINES/$machine/data/"
+    let tracked: Set<str> = Set.new()
+    for path in git(cache, ["ls-files", "-z", "--", prefix.clone()])?.split("\0") { let _ = tracked.insert(path.clone()) }
+    for f in m.files {
+        if !tracked.contains("$prefix${f.rel_path}") {
+            fail ccsync.fault("git did not commit ${f.rel_path}; the pushed snapshot would be incomplete")
+        }
+    }
+}
+
+/// Publishes the staged snapshot as `machine`'s.
+pub fn push(p: ccsync.paths.Places, remote: str, staging: str, machine: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { ccsync.Fault } {
+    let held = lock(p)?
+    defer std.sys.Fs.close_quiet(move held)
+    let cache = p.repo()
+    ensure_clone(cache, remote, .BestEffort)?
+    overlay(cache, staging, machine)?
+    if succeeds(cache, ["push", "-u", "origin", "HEAD"]) { return }
+    // Another machine may have pushed since the fetch. Each writes only its own subtree, so
+    // redoing ours on the new tip loses nothing; a second failure is real.
+    align(cache, .BestEffort)?
+    overlay(cache, staging, machine)?
+    let _ = git(cache, ["push", "-u", "origin", "HEAD"])?
+}
+
+priv fn subtrees(cache: str) -> Vec<Subtree> needs { std.sys.Fs } fails { ccsync.Fault } {
+    let out: Vec<Subtree> = []
+    let machines = std.path.join(cache, MACHINES)
+    let legacy = ccsync.disk.exists(std.path.join(cache, ccsync.manifest.NAME))
+    if ccsync.disk.kind_at(machines) is .Some(.Dir) {
+        for e in ccsync.disk.list(machines)? {
+            let dir = std.path.join(machines, e.name)
+            if !(e.kind is .Dir) || !ccsync.disk.exists(std.path.join(dir, ccsync.manifest.NAME)) { continue }
+            if e.name == LEGACY { legacy = false }
+            out.push(Subtree { machine: e.name.clone(), dir })
+        }
+    }
+    if legacy { out.push(Subtree { machine: LEGACY.clone(), dir: cache.clone() }) }
+    out.sort_by { a, b => std.text.cmp(a.machine, b.machine) }
+    out
+}
+
+/// The snapshot to read: `from` if given, else this machine's own, else the only one there is.
+priv fn select(cache: str, from: Option<str>, own: str) -> str needs { std.sys.Fs } fails { ccsync.Fault } {
+    let all = subtrees(cache)?
+    let names: Vec<str> = []
+    for t in all {
+        if t.machine == (from ?? own) { return t.dir.clone() }
+        names.push(t.machine.clone())
+    }
+    let have = std.text.join(names, ", ")
+    if from is .Some(wanted) { fail ccsync.fault("no snapshot from machine \"$wanted\" (have: $have); see `ccsync machines`") }
+    if all.is_empty() { fail ccsync.fault("no snapshot found on the remote; run `ccsync backup` first") }
+    if all.len() > 1 {
+        fail ccsync.fault("multiple machines have snapshots ($have); pick one with `ccsync pull --from <machine>`")
+    }
+    all[0].dir.clone()
+}
+
+/// Copies a snapshot from the remote into `staging`: the latest, or the one at commit `at`.
+pub fn pull(p: ccsync.paths.Places, remote: str, staging: str, from: Option<str>, own: str, at: Option<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { ccsync.Fault } {
+    // Only a hash, so it can't be read as an option or a ref expression.
+    if at is .Some(commit) && !is_hash(commit) { fail ccsync.fault("invalid commit \"$commit\": pass a hash from `ccsync history`") }
+    let held = lock(p)?
+    defer std.sys.Fs.close_quiet(move held)
+    let cache = p.repo()
+    ensure_clone(cache, remote, .Strict)?
+    if at is .Some(commit) {
+        if !succeeds(cache, ["rev-parse", "--verify", "--quiet", "$commit^{commit}"]) {
+            fail ccsync.fault("commit $commit not found; see `ccsync history`")
+        }
+        let _ = git(cache, ["reset", "--hard", commit.clone()])?
+    }
+    let done = try {
+        let dir = select(cache, from, own)?
+        let fresh = ccsync.snapshot.open_incoming(staging)?
+        copy_snapshot(dir, fresh) catch { e => { ccsync.snapshot.discard(fresh); fail e } }
+        // Marked before the swap: staging must never hold a pulled snapshot that push would accept.
+        let source = if at is .Some(commit) { "$remote at $commit" } else { remote.clone() }
+        ccsync.disk.put(ccsync.paths.pulled_marker(fresh), std.bytes.of_str(source))?
+        ccsync.snapshot.install(fresh, staging)?
+    }
+    // Back to the tip whatever happened. The next strict read aligns anyway.
+    if at is .Some(_) { align(cache, .BestEffort)? }
+    done?
+}
+
+pub fn is_hash(s: str) -> bool {
+    for i in 0..s.len() {
+        if !std.text.is_ascii_hexdigit(s.byte(i)) { return false }
+    }
+    s.len() > 0
+}
+
+/// A machine's manifest on the remote, without staging anything.
+pub fn remote_manifest(p: ccsync.paths.Places, remote: str, from: Option<str>, own: str) -> ccsync.manifest.Manifest needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { ccsync.Fault } {
+    let held = lock(p)?
+    defer std.sys.Fs.close_quiet(move held)
+    ensure_clone(p.repo(), remote, .Strict)?
+    ccsync.manifest.read(select(p.repo(), from, own)?)?
+}
+
+pub fn machines(p: ccsync.paths.Places, remote: str) -> Vec<(str, ccsync.manifest.Manifest)> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { ccsync.Fault } {
+    let held = lock(p)?
+    defer std.sys.Fs.close_quiet(move held)
+    ensure_clone(p.repo(), remote, .Strict)?
+    let out: Vec<(str, ccsync.manifest.Manifest)> = []
+    for t in subtrees(p.repo())? {
+        // One unreadable manifest shouldn't hide the others.
+        let m = ccsync.manifest.read(t.dir) catch { ccsync.Fault { .. } => continue }
+        out.push((t.machine.clone(), m))
+    }
+    out
+}
+
+/// The newest `limit` snapshot commits.
+pub fn history(p: ccsync.paths.Places, remote: str, limit: u64) -> Vec<Commit> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { ccsync.Fault } {
+    let held = lock(p)?
+    defer std.sys.Fs.close_quiet(move held)
+    ensure_clone(p.repo(), remote, .Strict)?
+    let out: Vec<Commit> = []
+    // Fails in a repo without commits, which simply has no history.
+    let log = git(p.repo(), ["log", "--pretty=%h%x00%cI%x00%s", "-n", "$limit"]) catch { ccsync.Fault { .. } => return out }
+    for line in log.lines() {
+        let parts = line.split("\0")
+        if parts.len() == 3 { out.push(Commit { hash: parts[0].clone(), date: parts[1].clone(), subject: parts[2].clone() }) }
+    }
+    out
+}

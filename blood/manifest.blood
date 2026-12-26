@@ -1,0 +1,61 @@
+/// `manifest.json`, carried by every snapshot: per-file hashes for the integrity check, and the
+/// source machine's paths, which are what makes remapping possible. Schema version 1, shared
+/// with the Rust ccsync.
+namespace ccsync.manifest
+
+pub const NAME: str = "manifest.json"
+
+pub const VERSION: u64 = 1
+
+/// The on-disk formats are the Rust ccsync 0.1.0's; the suffix says which build wrote one.
+pub const TOOL_VERSION: str = "0.1.0-blood"
+
+@derive(Eq, Show, std.Json)
+pub struct FileEntry {
+    pub rel_path: str
+    pub sha256: str
+    pub size: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProjectRoot {
+    /// The directory name under `projects/`.
+    pub encoded: str
+    /// The working directory it stands for.
+    pub decoded_path: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Manifest {
+    pub manifest_version: u64
+    pub ccsync_version: str
+    pub source_host: str
+    pub source_home: str
+    pub created_at: str
+    pub files: Vec<FileEntry>
+    pub project_roots: Vec<ProjectRoot>
+    /// Secret-shaped spans redacted from transcripts in the staged copy.
+    pub redacted_spans: u64 = 0
+    /// Directories beside `source_home` whose names extend it (`/Users/alice-2`): encoded, they
+    /// look like paths under it, so remapping needs to know them.
+    pub source_home_siblings: Vec<str> = []
+}
+
+pub fn Manifest.write(m: Manifest, dir: str) needs { std.sys.Fs } fails { ccsync.Fault } {
+    let text = std.json.format_pretty(std.json.encode(m)) catch {
+        e => fail ccsync.fault("encoding $NAME: ${e.format()}")
+    }
+    ccsync.disk.put(std.path.join(dir, NAME), std.bytes.of_str(text.trim()))?
+}
+
+pub fn read(dir: str) -> Manifest needs { std.sys.Fs } fails { ccsync.Fault } {
+    let path = std.path.join(dir, NAME)
+    let text = ccsync.disk.read_text(path)?
+    let m = std.json.decode<Manifest>(text) catch {
+        e => fail ccsync.fault("parsing $path: ${e.format()}")
+    }
+    if m.manifest_version > VERSION {
+        fail ccsync.fault("$path has version ${m.manifest_version}; this ccsync reads up to $VERSION")
+    }
+    m
+}

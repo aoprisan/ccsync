@@ -186,6 +186,15 @@ snapshot ──> (git push | archive create) ──> [transport] ──> (git pu
 - **`tui.rs`** / **`theme.rs`** / **`backups.rs`** — ratatui interactive UI for
   reviewing/browsing/pushing backups.
 
+## Blood port (`blood/`)
+
+A port of the core pipeline (no archives, profiles commands, layers, TUI or service) to Blood
+0.0.23; see `blood/README.md`. It shares the config, staging, manifest and repo formats, and the
+invariants above apply to it too. When you change a format, a secret pattern, the encoding or an
+executables gate in `src/`, change it in `blood/` as well, then run `blood/tests/parity.py`,
+which compares both binaries. Before calling Blood code done, run
+`blood check --all-errors && blood test && blood lint` in `blood/`.
+
 ## Conventions
 
 - Errors: library code returns `anyhow::Result`; typed variants live in

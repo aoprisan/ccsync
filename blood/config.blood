@@ -1,0 +1,257 @@
+/// `config.toml`, shared with the Rust ccsync. Keys this version has no use for (`[service]`,
+/// `[[layers]]`, ...) are left alone: edits go into the text, never through a re-serialization.
+namespace ccsync.config
+
+/// What `ccsync init` writes, and the value of every key a config file leaves out.
+pub const DEFAULT: str = r#"include = [
+    "settings.json",
+    "CLAUDE.md",
+    "keybindings.json",
+    "rules",
+    "skills",
+    "commands",
+    "agents",
+    "agent-memory",
+    "output-styles",
+    "workflows",
+    "themes",
+    "plugins",
+    "projects",
+    "todos",
+]
+exclude = [
+    ".credentials.json",
+    "shell-snapshots",
+    "session-env",
+    "backups",
+    "statsig",
+    ".last-cleanup",
+    "launcher-settings.json",
+    "policy-limits.json",
+    "remote-settings.json",
+    "settings.local.json",
+    "ide",
+    "plugins/repos",
+    "plugins/cache",
+    "plugins/marketplaces",
+]
+include_sessions = true
+include_mcp_servers = true
+transcript_secrets = "redact"
+confirm_hooks = true
+
+[remap]
+
+[service]
+enabled = false
+interval_minutes = 60
+destination = "git"
+allow_secrets = false
+
+[profiles]
+components = [
+    "settings.json",
+    "CLAUDE.md",
+    "agents",
+    "skills",
+    "commands",
+    "output-styles",
+]
+include_user_mcp = true
+sync = true
+
+[codex]
+enabled = false
+
+[copilot]
+enabled = false
+"#
+
+@derive(Copy, Eq, Show)
+pub enum Transcripts {
+    /// Replace each secret-shaped span in the staged copy.
+    Redact
+    /// Abort, as for a config file.
+    Abort
+    /// Capture verbatim.
+    Ignore
+}
+
+pub struct Config {
+    pub include: Vec<str>
+    pub exclude: Vec<str>
+    pub include_sessions: bool
+    pub include_mcp_servers: bool
+    pub transcripts: Transcripts
+    pub confirm_hooks: bool
+    pub remote: Option<str>
+    /// The configured id, if any; [[Config.machine]] is the one in effect.
+    pub machine_id: Option<str>
+    /// This machine's `machines/<id>/` subtree in the sync repo.
+    pub machine: str
+    pub remap: Vec<ccsync.remap.Mapping>
+    /// Whether the profile store travels with snapshots.
+    pub profiles_sync: bool
+    /// `service.allow_secrets`: what `diff` assumes a snapshot was taken with.
+    pub allow_secrets: bool
+    /// `codex` / `copilot` when enabled, which this version can't capture.
+    pub other_tools: Vec<str>
+}
+
+priv fn wrong(key: str, want: str) -> ccsync.Fault { ccsync.fault("config: `$key` must be $want") }
+
+priv fn flag(t: toml.Value, key: str, mut into: bool) fails { ccsync.Fault } {
+    match t.get(key) {
+        .None => {}
+        .Some(.Bool { v }) => { into = v }
+        .Some(_) => fail wrong(key, "true or false"),
+    }
+}
+
+priv fn text(t: toml.Value, key: str) -> Option<str> fails { ccsync.Fault } {
+    match t.get(key) {
+        .None => .None,
+        .Some(.Str { v }) => .Some(v.clone()),
+        .Some(_) => fail wrong(key, "a string"),
+    }
+}
+
+/// Appends the strings of the array at `key` that `into` doesn't hold yet.
+priv fn extend(t: toml.Value, key: str, mut into: Vec<str>) fails { ccsync.Fault } {
+    match t.get(key) {
+        .None => {}
+        .Some(.Array { items }) => {
+            for item in items {
+                match item {
+                    .Str { v } => { if !into.contains(v) { into.push(v.clone()) } }
+                    _ => fail wrong(key, "a list of strings"),
+                }
+            }
+        }
+        .Some(_) => fail wrong(key, "a list of strings"),
+    }
+}
+
+/// The table at `key`, empty when absent.
+priv fn table(t: toml.Value, key: str) -> toml.Value fails { ccsync.Fault } {
+    match t.get(key) {
+        .None => .Table { entries: [] },
+        .Some(v) => if v is .Table { .. } { v.clone() } else { fail wrong(key, "a table") },
+    }
+}
+
+/// Adds `[remap]` pairs, a later table winning over an earlier one.
+priv fn remaps(t: toml.Value, mut into: Vec<ccsync.remap.Mapping>) fails { ccsync.Fault } {
+    let pairs = table(t, "remap")?
+    let .Table { entries } = pairs else { return }
+    for e in entries {
+        let .Some(to) = text(pairs, e.key)? else { continue }
+        into.retain { m => m.from != e.key }
+        into.push(ccsync.remap.Mapping { from: e.key.clone(), to })
+    }
+}
+
+/// Directory name for a machine id: letters, digits, `-`, `_` and `.`, with no dots at the ends.
+pub fn sanitize_id(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in raw.chars() {
+        let plain = c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '-' || c == '_' || c == '.')
+        out.push_byte(if plain { c.to_u8() } else { '-' })
+    }
+    let id = std.text.from_utf8_lossy(out)
+    while id.starts_with(".") { id = id[1..].clone() }
+    while id.ends_with(".") { id = id[..id.len() - 1].clone() }
+    if id.is_empty() { "default" } else { id }
+}
+
+/// Reads a config over the defaults, with this machine's `[machines.<id>]` additions folded in.
+pub fn parse(source: str, hostname: str) -> Config fails { ccsync.Fault } {
+    let c = Config {
+        include: [],
+        exclude: [],
+        include_sessions: true,
+        include_mcp_servers: true,
+        transcripts: .Redact,
+        confirm_hooks: true,
+        remote: .None,
+        machine_id: .None,
+        machine: "",
+        remap: [],
+        profiles_sync: true,
+        allow_secrets: false,
+        other_tools: [],
+    }
+    let t = toml.parse(source) catch { e => fail ccsync.fault("parsing config: line ${e.line}: ${e.msg}") }
+    let base = toml.parse(DEFAULT) catch { e => fail ccsync.fault("built-in config: ${e.msg}") }
+    extend(if t.get("include") is .Some(_) { t } else { base }, "include", mut c.include)?
+    extend(if t.get("exclude") is .Some(_) { t } else { base }, "exclude", mut c.exclude)?
+    flag(t, "include_sessions", mut c.include_sessions)?
+    flag(t, "include_mcp_servers", mut c.include_mcp_servers)?
+    flag(t, "confirm_hooks", mut c.confirm_hooks)?
+    if text(t, "transcript_secrets")? is .Some(mode) {
+        c.transcripts = if mode == "redact" {
+            .Redact
+        } else if mode == "abort" {
+            .Abort
+        } else if mode == "ignore" {
+            .Ignore
+        } else {
+            fail wrong("transcript_secrets", "\"redact\", \"abort\" or \"ignore\"")
+        }
+    }
+    c.remote = text(t, "remote")?
+    c.machine_id = text(t, "machine_id")?
+    c.machine = sanitize_id(c.machine_id.clone() ?? hostname.clone())
+    remaps(t, mut c.remap)?
+    flag(table(t, "profiles")?, "sync", mut c.profiles_sync)?
+    flag(table(t, "service")?, "allow_secrets", mut c.allow_secrets)?
+    for tool in ["codex", "copilot"] {
+        let on = false
+        flag(table(t, tool)?, "enabled", mut on)?
+        if on { c.other_tools.push(tool.clone()) }
+    }
+
+    let mine = table(table(t, "machines")?, c.machine)?
+    extend(mine, "include_extra", mut c.include)?
+    extend(mine, "exclude_extra", mut c.exclude)?
+    remaps(mine, mut c.remap)?
+    c
+}
+
+pub fn load(path: str) -> Config needs { std.sys.Fs, std.sys.Env } fails { ccsync.Fault } {
+    let host = hostname()
+    parse(if ccsync.disk.exists(path) { ccsync.disk.read_text(path)? } else { "" }, host)?
+}
+
+pub fn hostname() -> str needs { std.sys.Env } {
+    std.sys.Env.hostname() catch { std.sys.IoError { .. } => std.sys.Env.var_non_empty("HOSTNAME") ?? "unknown" }
+}
+
+/// True when `rel` is an excluded path or below one.
+pub fn Config.is_excluded(c: Config, rel: str) -> bool {
+    for raw in c.exclude {
+        let ex = trim_slash(raw)
+        if rel == ex || rel.starts_with("$ex/") { return true }
+    }
+    false
+}
+
+pub fn trim_slash(s: str) -> str {
+    let out = s.clone()
+    while out.ends_with("/") { out = out[..out.len() - 1].clone() }
+    out
+}
+
+/// Sets one top-level string in the config file, creating the file from [[DEFAULT]] first.
+/// Comments and every other key stay as they are.
+pub fn set_key(path: str, key: str, value: str) needs { std.sys.Fs } fails { ccsync.Fault } {
+    let old = if ccsync.disk.exists(path) { ccsync.disk.read_text(path)? } else { DEFAULT.clone() }
+    let new = with_key(old, key, value)?
+    ccsync.disk.replace(path, std.bytes.of_str(new))?
+}
+
+pub fn with_key(source: str, key: str, value: str) -> str fails { ccsync.Fault } {
+    toml.edit(source, [toml.EditOp.Set { path: key.clone(), raw_value: value.clone(), as_string: true }]) catch {
+        e => fail ccsync.fault("editing `$key` in the config: $e")
+    }
+}

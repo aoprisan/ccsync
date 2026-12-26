@@ -1,0 +1,44 @@
+/// Comparing local state with a snapshot. The local side is a dry-run snapshot, so what is
+/// compared is exactly what a real one would capture.
+namespace ccsync.diff
+
+@derive(Copy, Eq, Show)
+pub enum State { LocalOnly, SnapshotOnly, Changed }
+
+@derive(Eq, Show)
+pub struct Entry {
+    pub rel: str
+    pub state: State
+}
+
+/// Differences between `~/.claude` now and `other`, by path.
+pub fn against(p: ccsync.paths.Places, c: ccsync.config.Config, other: ccsync.manifest.Manifest) -> Vec<Entry> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { ccsync.Fault } {
+    let local = ccsync.snapshot.build(p, c, p.staging(), ccsync.snapshot.Options { dry_run: true, allow_secrets: c.allow_secrets }) catch {
+        e => {
+            if e.kind != .Secret { fail e }
+            // Nothing leaves the machine in a diff, and without this a setup snapshotted with
+            // --allow-secrets could never be compared.
+            std.sys.Stdio.eprintln("note: ${e.msg}; diffing as `--allow-secrets` would (a real snapshot aborts without it, and redacted transcripts may show as changed)")
+            ccsync.snapshot.build(p, c, p.staging(), ccsync.snapshot.Options { dry_run: true, allow_secrets: true })?
+        }
+    }
+    compare(local, other)
+}
+
+pub fn compare(local: ccsync.manifest.Manifest, other: ccsync.manifest.Manifest) -> Vec<Entry> {
+    let theirs: Map<str, str> = Map.new()
+    for f in other.files { let _ = theirs.put(f.rel_path.clone(), f.sha256.clone()) }
+    let out: Vec<Entry> = []
+    for f in local.files {
+        match theirs.lookup(f.rel_path) {
+            .None => out.push(Entry { rel: f.rel_path.clone(), state: .LocalOnly }),
+            .Some(sha) => {
+                if sha != f.sha256 { out.push(Entry { rel: f.rel_path.clone(), state: .Changed }) }
+                let _ = theirs.remove(f.rel_path)
+            }
+        }
+    }
+    for rel in theirs.keys_view() { out.push(Entry { rel: rel.clone(), state: .SnapshotOnly }) }
+    out.sort_by { a, b => std.text.cmp(a.rel, b.rel) }
+    out
+}

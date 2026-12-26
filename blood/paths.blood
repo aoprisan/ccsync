@@ -1,0 +1,149 @@
+/// Where everything lives, and Claude Code's encoding of a working directory into a session
+/// directory name under `~/.claude/projects/`.
+namespace ccsync.paths
+
+/// Every location a command touches, resolved once from the environment so nothing below `main`
+/// reads it again (and tests can point the whole program at a scratch directory).
+pub struct Places {
+    pub home: str
+    /// `$CLAUDE_CONFIG_DIR`, else `~/.claude`.
+    pub claude: str
+    /// `.claude.json`: inside `$CLAUDE_CONFIG_DIR` when set, else in the home directory.
+    pub claude_json: str
+    /// ccsync's own directory: `<config>/ccsync`.
+    pub own: str
+}
+
+pub fn Places.at(home: str) -> Places {
+    Places {
+        home: home.clone(),
+        claude: std.path.join(home, ".claude"),
+        claude_json: std.path.join(home, ".claude.json"),
+        own: std.path.join(home, ".config/ccsync"),
+    }
+}
+
+pub fn Places.from_env() -> Places needs { std.sys.Env } fails { ccsync.Fault } {
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else {
+        fail ccsync.fault("could not locate the Claude Code directory (~/.claude); set CLAUDE_CONFIG_DIR or HOME")
+    }
+    let p = Places.at(home)
+    if std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") is .Some(dir) {
+        p.claude = dir.clone()
+        p.claude_json = std.path.join(dir, ".claude.json")
+    }
+    if std.os.target() is .MacOs {
+        p.own = std.path.join(home, "Library/Application Support/ccsync")
+    } else if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(dir) && dir.starts_with("/") {
+        // The XDG spec has relative values ignored.
+        p.own = std.path.join(dir, "ccsync")
+    }
+    p
+}
+
+pub fn Places.config(p: Places) -> str { std.path.join(p.own, "config.toml") }
+
+pub fn Places.staging(p: Places) -> str { std.path.join(p.own, "staging") }
+
+pub fn Places.repo(p: Places) -> str { std.path.join(p.own, "repo") }
+
+pub fn Places.profiles(p: Places) -> str { std.path.join(p.own, "profiles") }
+
+/// Marks staging as holding a snapshot that was pulled or imported, not taken here. `push`
+/// refuses one; the next snapshot clears it.
+pub fn pulled_marker(staging: str) -> str { std.path.join(staging, ".ccsync-pulled") }
+
+/// The longest session directory name Claude Code writes before cutting it and adding a hash.
+pub const MAX_ENCODED: u64 = 200
+
+/// Claude Code's character mapping, `s.replace(/[^a-zA-Z0-9]/g, "-")`, without the length cap.
+/// JavaScript works on UTF-16 units, so a character outside the BMP becomes two dashes. Use this
+/// for path prefixes and [[encode_path]] for the name of a session directory.
+pub fn encode_prefix(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for c in s.chars() {
+        if c < 128 && std.text.is_ascii_alnum(c.to_u8()) {
+            out.push_byte(c.to_u8())
+        } else {
+            out.push_byte('-')
+            if c > 65535 { out.push_byte('-') }
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The session directory name for an absolute path. Many paths share one name (`/a/b-c`,
+/// `/a/b.c`, `/a/b/c`), so it can't be inverted: decode through `manifest.project_roots`.
+pub fn encode_path(path: str) -> str {
+    let encoded = encode_prefix(path)
+    if encoded.len() <= MAX_ENCODED { return encoded }
+    "${encoded[0..MAX_ENCODED]}-${base36(js_hash(path))}"
+}
+
+/// `Math.abs` of the 32-bit `h = (h << 5) - h + unit | 0` over UTF-16 units.
+priv fn js_hash(s: str) -> u64 {
+    let h: u64 = 0
+    for c in s.chars() {
+        let cp = c.to_u64()
+        if cp > 65535 {
+            h = (h * 31 + 55296 + ((cp - 65536) >> 10)) & 4_294_967_295
+            h = (h * 31 + 56320 + ((cp - 65536) & 1023)) & 4_294_967_295
+        } else {
+            h = (h * 31 + cp) & 4_294_967_295
+        }
+    }
+    if h >= 2_147_483_648 { 4_294_967_296 - h } else { h }
+}
+
+const DIGITS: [u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz"
+
+priv fn base36(n: u64) -> str {
+    let out: Vec<u8> = []
+    loop (rest: u64 = n) {
+        out.push(DIGITS[rest % 36])
+        if rest < 36 { break }
+        continue(rest / 36)
+    }
+    out.reverse()
+    std.text.from_utf8_lossy(out)
+}
+
+/// The last resort for a name nothing resolves: every dash becomes a separator.
+pub fn decode_naive(encoded: str) -> str { encoded.replace("-", "/") }
+
+/// Finds the directory on this machine whose encoded path is `encoded`, walking down from `/`
+/// and keeping every directory still consistent with it. Shorter names go first, so `/a/b` wins
+/// over `/a-b`. A cut name resolves only when the cut falls in its last component.
+pub fn resolve_on_disk(encoded: str) -> Option<str> needs { std.sys.Fs } {
+    if !encoded.starts_with("-") { return .None }
+    descend("", "", encoded)
+}
+
+priv struct Lead {
+    enc: str
+    path: str
+}
+
+priv fn descend(base: str, base_enc: str, encoded: str) -> Option<str> needs { std.sys.Fs } {
+    let limit = std.num.min(encoded.len(), MAX_ENCODED)
+    // Unreadable directories just don't match.
+    let entries = std.sys.Fs.list(if base.is_empty() { "/" } else { base }) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let leads: Vec<Lead> = []
+    for e in entries {
+        if e.kind is .File { continue }
+        let enc = "$base_enc-${encode_prefix(e.name)}"
+        let n = std.num.min(enc.len(), limit)
+        if enc[0..n] == encoded[0..n] { leads.push(Lead { enc, path: "$base/${e.name}" }) }
+    }
+    leads.sort_by { a, b => a.enc.len().cmp(b.enc.len()) }
+    for l in leads {
+        if !ccsync.disk.is_dir(l.path) { continue }
+        if encode_path(l.path) == encoded { return .Some(l.path.clone()) }
+        if l.enc.len() < limit {
+            if descend(l.path, l.enc, encoded) is .Some(found) { return .Some(found) }
+        }
+    }
+    .None
+}
