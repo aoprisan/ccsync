@@ -394,9 +394,14 @@ directory whose name extends it with a dash (`/Users/alice-2` next to
   write one from an incoming snapshot.
 - **Symlinks are never written through** — `restore` skips any file whose
   destination is (or sits under) a symlink in `~/.claude`, e.g. a
-  dotfiles-managed `CLAUDE.md`, and backups keep links as links. Snapshots
-  don't follow symlinks (they are listed as skipped) and leave out nested
-  `.git` directories of cloned skills.
+  dotfiles-managed `CLAUDE.md`, and backups keep links as links.
+- **Symlinks are never followed into a snapshot** — links are listed as skipped
+  and their targets are not synced, including when an `include` entry (e.g.
+  `~/.claude/skills`) is itself a link or sits under one. Earlier versions did
+  capture the files behind such an entry, so they will drop out of your next
+  snapshot; to keep syncing them, replace the link with a real directory. A
+  symlinked `~/.claude` itself is fine. Nested `.git` directories of cloned
+  skills are left out too.
 - **Snapshots are integrity-checked** — every captured file's SHA-256 is
   recorded in the manifest, and `restore` verifies the staged data against it
   (both directions, plus path-safety checks) before touching anything. Archive

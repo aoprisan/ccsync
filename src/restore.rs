@@ -662,7 +662,7 @@ fn copy_symlink(src: &Path, _dst: &Path) -> Result<()> {
 /// The first path (`root/<prefix of rel>`) that is a symlink, checking every
 /// component of `rel` but not `root` itself (a symlinked `~/.claude` is the
 /// user's choice of location, not something we write through by accident).
-fn symlink_on_path(root: &Path, rel: &Path) -> Option<PathBuf> {
+pub(crate) fn symlink_on_path(root: &Path, rel: &Path) -> Option<PathBuf> {
     let mut cur = root.to_path_buf();
     for comp in rel.components() {
         cur.push(comp);

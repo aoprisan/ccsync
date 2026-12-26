@@ -25,6 +25,7 @@ use crate::manifest::{FileEntry, Manifest, ProjectRoot};
 use crate::mcp;
 use crate::paths;
 use crate::redact;
+use crate::restore::symlink_on_path;
 
 pub struct SnapshotOptions {
     pub dry_run: bool,
@@ -108,7 +109,7 @@ fn validate_include(entry: &str) -> Result<()> {
 }
 
 /// Plan every configured include entry under `claude_dir`, validating each
-/// entry first. Symlinks encountered below an entry are never followed; their
+/// entry first. Symlinks at, above or below an entry are never followed; their
 /// rel paths are appended to `symlinks` so callers can report them.
 fn plan_includes(
     claude_dir: &Path,
@@ -124,8 +125,9 @@ fn plan_includes(
         if (entry == "projects" || entry == "todos") && !config.include_sessions {
             continue;
         }
-        let src = claude_dir.join(entry);
-        if !src.exists() {
+        // Without the trailing slash, which would make the lookup follow a link.
+        let src = claude_dir.join(entry.trim_end_matches('/'));
+        if fs::symlink_metadata(&src).is_err() {
             continue;
         }
         plan_path(
@@ -141,16 +143,67 @@ fn plan_includes(
     Ok(())
 }
 
-/// Symlinks inside the included parts of `claude_dir` that a snapshot skips.
-/// Links are never followed (a link could point anywhere, including at
-/// credentials), so the linked content is not synced; surfacing them lets the
-/// user notice instead of losing that state silently. Sorted rel paths.
-pub fn skipped_symlinks(claude_dir: &Path, config: &Config) -> Result<Vec<String>> {
+/// Resolve everything a snapshot captures — the `~/.claude` includes, the
+/// profile store and the enabled tools' homes — into the files to copy and the
+/// symlinks skipped along the way (sorted staged-relative paths).
+fn plan_all(
+    claude_dir: &Path,
+    config: &Config,
+    opts: &SnapshotOptions,
+) -> Result<(Vec<PlannedFile>, Vec<String>)> {
     let mut planned = Vec::new();
     let mut symlinks = Vec::new();
     plan_includes(claude_dir, config, &mut planned, &mut symlinks)?;
+
+    // Bundle the profile store under the reserved `ccsync-profiles/` name so
+    // profiles ride along in snapshots; restore routes it back into the local
+    // store. The machine-local files (`active.json`, `trusted.json`) never
+    // travel.
+    if config.profiles.sync {
+        if let Some(profiles_root) = opts.profiles_root.as_deref() {
+            if profiles_root.is_dir() {
+                plan_path(
+                    profiles_root,
+                    profiles_root,
+                    crate::profile::PROFILES_COMPONENT,
+                    &|rel| {
+                        config.is_excluded(&format!("{}/{rel}", crate::profile::PROFILES_COMPONENT))
+                    },
+                    &|_| false,
+                    &mut planned,
+                    &mut symlinks,
+                )?;
+                let local: Vec<String> = crate::profile::LOCAL_FILES
+                    .iter()
+                    .map(|f| format!("{}/{f}", crate::profile::PROFILES_COMPONENT))
+                    .collect();
+                planned.retain(|p| !local.contains(&p.rel));
+                symlinks.retain(|l| !local.contains(l));
+            }
+        }
+    }
+
+    for home in &opts.tools {
+        plan_tool(home, config, &mut planned, &mut symlinks)?;
+    }
+
+    // Several includes can sit under the same link.
     symlinks.sort();
-    Ok(symlinks)
+    symlinks.dedup();
+    Ok((planned, symlinks))
+}
+
+/// Symlinks inside the parts of `claude_dir`, the profile store and the tools'
+/// homes that a snapshot with `opts` skips. Links are never followed (a link
+/// could point anywhere, including at credentials), so the linked content is
+/// not synced; surfacing them lets the user notice instead of losing that
+/// state silently. Sorted staged-relative paths.
+pub fn skipped_symlinks(
+    claude_dir: &Path,
+    config: &Config,
+    opts: &SnapshotOptions,
+) -> Result<Vec<String>> {
+    Ok(plan_all(claude_dir, config, opts)?.1)
 }
 
 /// Reports copy progress while a snapshot is built. Implemented by the CLI to
@@ -225,41 +278,8 @@ fn build_inner(
     // Plan first: resolve the complete file list (applying include/exclude and
     // the credential hard-block) so progress has an accurate total before any
     // bytes are read or copied.
-    let mut planned = Vec::new();
     // Skipped symlinks are reported separately via `skipped_symlinks`.
-    let mut symlinks = Vec::new();
-    plan_includes(claude_dir, config, &mut planned, &mut symlinks)?;
-
-    // Bundle the profile store under the reserved `ccsync-profiles/` name so
-    // profiles ride along in snapshots; restore routes it back into the local
-    // store. The machine-local files (`active.json`, `trusted.json`) never
-    // travel.
-    if config.profiles.sync {
-        if let Some(profiles_root) = opts.profiles_root.as_deref() {
-            if profiles_root.is_dir() {
-                plan_path(
-                    profiles_root,
-                    profiles_root,
-                    crate::profile::PROFILES_COMPONENT,
-                    &|rel| {
-                        config.is_excluded(&format!("{}/{rel}", crate::profile::PROFILES_COMPONENT))
-                    },
-                    &|_| false,
-                    &mut planned,
-                    &mut symlinks,
-                )?;
-                let local: Vec<String> = crate::profile::LOCAL_FILES
-                    .iter()
-                    .map(|f| format!("{}/{f}", crate::profile::PROFILES_COMPONENT))
-                    .collect();
-                planned.retain(|p| !local.contains(&p.rel));
-            }
-        }
-    }
-
-    for home in &opts.tools {
-        plan_tool(home, config, &mut planned, &mut symlinks)?;
-    }
+    let (planned, _) = plan_all(claude_dir, config, opts)?;
 
     let total_bytes: u64 = planned.iter().map(|p| p.size).sum();
     if let Some(p) = progress {
@@ -282,7 +302,9 @@ fn build_inner(
     // with the naive decode as a last resort.
     if config.include_sessions {
         let projects = claude_dir.join("projects");
-        if projects.is_dir() {
+        // Sessions behind a symlinked `projects` aren't captured, so their
+        // roots aren't recorded either.
+        if projects.is_dir() && symlink_on_path(claude_dir, Path::new("projects")).is_none() {
             let known = known_project_paths(opts.claude_json.as_deref());
             for child in fs::read_dir(&projects)? {
                 let child = child?;
@@ -423,12 +445,6 @@ fn capture_mcp_servers(
     Ok(())
 }
 
-/// Walk a single include entry (file or directory tree) and append the files
-/// that survive include/exclude to `out`, with rel paths computed against
-/// `base` and prefixed by `rel_prefix` (empty for the `~/.claude` walk;
-/// `ccsync-profiles` for the bundled profile store). The credential
-/// hard-block aborts the whole snapshot here, before any bytes are read.
-/// Symlinks are never followed; non-excluded ones are recorded in `symlinks`.
 /// Plan the configured entries of another coding agent's home under its
 /// reserved component. Its credential files are hard-blocked whatever the
 /// config says; session entries follow `include_sessions` and get the
@@ -481,7 +497,12 @@ fn plan_tool(
 /// Plan every file under `src` (relative to `base`, recorded under
 /// `rel_prefix`). `excluded` and `blocked` see the `base`-relative path:
 /// excluded files are skipped, blocked ones (a tool's credential files) abort
-/// the snapshot like `.credentials.json` does.
+/// the snapshot like `.credentials.json` does, before any bytes are read.
+///
+/// Symlinks are never followed, whether below `src`, `src` itself or a
+/// directory between `base` and `src`; non-excluded ones are recorded in
+/// `symlinks`. `base` itself may be a link: a symlinked `~/.claude` (or tool
+/// home, or profile store) is the user's choice of location.
 fn plan_path(
     src: &Path,
     base: &Path,
@@ -491,6 +512,17 @@ fn plan_path(
     out: &mut Vec<PlannedFile>,
     symlinks: &mut Vec<String>,
 ) -> Result<()> {
+    // `WalkDir` descends into a root that is itself a symlink even with
+    // `follow_links(false)`, and never sees links above it: check both here.
+    let src_rel = rel_to_base(src, base)?;
+    if let Some(link) = symlink_on_path(base, src.strip_prefix(base)?) {
+        let link_rel = rel_to_base(&link, base)?;
+        if !excluded(&link_rel) && !excluded(&src_rel) {
+            symlinks.push(prefixed(rel_prefix, &link_rel));
+        }
+        return Ok(());
+    }
+
     // Nested git metadata (a skill cloned from its own repo) is skipped
     // wholesale: it can't be committed inside the sync repo (it would become
     // a gitlink and the snapshot would fail integrity on every pull), and the
@@ -506,22 +538,12 @@ fn plan_path(
             continue;
         }
         let abs = entry.path();
-        let stripped = abs.strip_prefix(base).with_context(|| {
-            format!(
-                "{} is outside the snapshot base {}",
-                abs.display(),
-                base.display()
-            )
-        })?;
-        let inner = stripped.to_string_lossy().replace('\\', "/");
-        let rel = if rel_prefix.is_empty() {
-            inner.clone()
-        } else {
-            format!("{rel_prefix}/{inner}")
-        };
+        let inner = rel_to_base(abs, base)?;
+        let rel = prefixed(rel_prefix, &inner);
 
         if file_type.is_symlink() {
-            if !excluded(&inner) {
+            // Empty for the walk root when `base` itself is a link.
+            if !inner.is_empty() && !excluded(&inner) {
                 symlinks.push(rel);
             }
             continue;
@@ -551,6 +573,27 @@ fn plan_path(
         });
     }
     Ok(())
+}
+
+/// `path` relative to `base`, with `/` separators.
+fn rel_to_base(path: &Path, base: &Path) -> Result<String> {
+    let stripped = path.strip_prefix(base).with_context(|| {
+        format!(
+            "{} is outside the snapshot base {}",
+            path.display(),
+            base.display()
+        )
+    })?;
+    Ok(stripped.to_string_lossy().replace('\\', "/"))
+}
+
+/// `inner` under the reserved component `rel_prefix` (empty: no component).
+fn prefixed(rel_prefix: &str, inner: &str) -> String {
+    if rel_prefix.is_empty() {
+        inner.to_string()
+    } else {
+        format!("{rel_prefix}/{inner}")
+    }
 }
 
 /// Scan, hash, and (unless dry-run) copy a single planned file into staging.
@@ -1367,7 +1410,7 @@ mod tests {
                 err.to_string().contains("invalid include entry"),
                 "{bad:?}: got {err:#}"
             );
-            assert!(skipped_symlinks(&claude, &cfg).is_err());
+            assert!(skipped_symlinks(&claude, &cfg, &plain_opts()).is_err());
         }
         // Nested relative entries remain fine.
         let mut cfg = Config::default();
@@ -1414,9 +1457,116 @@ mod tests {
         assert!(!rels.iter().any(|r| r.starts_with("skills/linked")));
         assert!(!rels.contains(&"skills/note.md"));
 
-        let skipped = skipped_symlinks(&claude, &cfg).unwrap();
+        let skipped = skipped_symlinks(&claude, &cfg, &plain_opts()).unwrap();
         assert_eq!(skipped, vec!["skills/linked", "skills/note.md"]);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_include_roots_are_skipped_and_reported() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let claude = tmp.path().join("claude");
+        let staging = tmp.path().join("staging");
+        let dots = tmp.path().join("dots");
+        write(&dots.join("x/SKILL.md"), "# linked");
+        write(&dots.join("y/SKILL.md"), "# linked");
+        write(&dots.join("-home-alice-proj/s.jsonl"), "{}\n");
+        write(&claude.join("settings.json"), "{}");
+        // An include root, one with a trailing slash, a dangling one, the
+        // parent of two includes, and excluded ones.
+        for link in ["skills", "rules", "a", "projects", "hidden", "b"] {
+            symlink(&dots, claude.join(link)).unwrap();
+        }
+        symlink(tmp.path().join("gone"), claude.join("commands")).unwrap();
+        let cfg = Config {
+            include: [
+                "settings.json",
+                "skills",
+                "rules/",
+                "commands",
+                "a/x",
+                "a/y",
+                "projects",
+                "hidden",
+                "b/x",
+            ]
+            .map(String::from)
+            .to_vec(),
+            exclude: vec!["hidden".into(), "b/x".into()],
+            ..Config::default()
+        };
+
+        let expected = ["a", "commands", "projects", "rules", "skills"];
+        let m = build(&claude, &staging, &cfg, &plain_opts()).unwrap();
+        let rels: Vec<&str> = m.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(rels, ["settings.json"]);
+        assert!(!staging.join("data/skills").exists());
+        assert!(m.project_roots.is_empty());
+        assert_eq!(
+            skipped_symlinks(&claude, &cfg, &plain_opts()).unwrap(),
+            expected
+        );
+
+        // A symlinked claude dir is a supported setup, not a skipped link.
+        let link = tmp.path().join("claude-link");
+        symlink(&claude, &link).unwrap();
+        write(&claude.join("agents/real.md"), "# real");
+        let mut cfg = cfg;
+        cfg.include.push("agents".into());
+        let m = build(&link, &staging, &cfg, &plain_opts()).unwrap();
+        let rels: Vec<&str> = m.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(rels, ["settings.json", "agents/real.md"]);
+        assert_eq!(
+            skipped_symlinks(&link, &cfg, &plain_opts()).unwrap(),
+            expected
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_in_tool_homes_and_profile_store_are_skipped_and_reported() {
+        use crate::tools::Tool;
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let claude = tmp.path().join("claude");
+        fs::create_dir_all(&claude).unwrap();
+        let dots = tmp.path().join("dots");
+        write(&dots.join("fix.md"), "linked");
+        let codex = tmp.path().join("codex");
+        write(&codex.join("AGENTS.md"), "be terse");
+        symlink(&dots, codex.join("prompts")).unwrap();
+        let store = tmp.path().join("profiles");
+        write(&store.join("work/CLAUDE.md"), "# work");
+        symlink(&dots, store.join("work/skills")).unwrap();
+        // Machine-local store files never travel, so they aren't reported.
+        symlink(dots.join("fix.md"), store.join("active.json")).unwrap();
+        // Both roots are themselves reached through a link.
+        let (codex_link, store_link) = (tmp.path().join("codex-l"), tmp.path().join("store-l"));
+        symlink(&codex, &codex_link).unwrap();
+        symlink(&store, &store_link).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.codex.enabled = true;
+        cfg.profiles.sync = true;
+        for (codex, store) in [(&codex, &store), (&codex_link, &store_link)] {
+            let opts = SnapshotOptions {
+                profiles_root: Some(store.clone()),
+                ..tool_opts(Tool::Codex, codex)
+            };
+            let m = build(&claude, &tmp.path().join("staging"), &cfg, &opts).unwrap();
+            let rels: Vec<&str> = m.files.iter().map(|f| f.rel_path.as_str()).collect();
+            assert_eq!(
+                rels,
+                ["ccsync-profiles/work/CLAUDE.md", "ccsync-codex/AGENTS.md"]
+            );
+            assert_eq!(
+                skipped_symlinks(&claude, &cfg, &opts).unwrap(),
+                ["ccsync-codex/prompts", "ccsync-profiles/work/skills"]
+            );
+        }
+    }
+
     #[test]
     fn skips_nested_git_metadata() {
         let tmp = tempfile::tempdir().unwrap();
