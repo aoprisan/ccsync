@@ -491,7 +491,7 @@ fn cmd_snapshot(config: &Config, dry_run: bool, allow_secrets: bool) -> Result<(
             );
         }
     }
-    let symlinks = snapshot::skipped_symlinks(&claude, config)?;
+    let symlinks = snapshot::skipped_symlinks(&claude, config, &opts)?;
     if !symlinks.is_empty() {
         println!(
             "  warning: {} symlink(s) skipped (links are never followed, so their targets are not synced): {}",
