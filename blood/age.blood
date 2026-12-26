@@ -1,0 +1,140 @@
+/// The age file format (https://c2sp.org/age), passphrases only: a text header that wraps a random
+/// file key with scrypt, then the data in 64 KiB pieces, each sealed with ChaCha20-Poly1305. The
+/// `age` tool and the Rust ccsync read these files, and the other way round.
+namespace ccsync.age
+
+const VERSION: str = "age-encryption.org/v1\n"
+
+const LABEL: str = "age-encryption.org/v1/scrypt"
+
+/// The `age` tool's own default: 256 MiB, and about a second.
+const LOG_N: u64 = 18
+
+/// The most work a file may ask for (4 GiB), which is the `age` tool's limit too.
+const MAX_LOG_N: u64 = 22
+
+const PIECE: u64 = 65536
+
+const TAG: u64 = 16
+
+/// `log_n` is the scrypt work factor; only tests want a cheaper one.
+pub fn seal(plain: [u8], passphrase: str, log_n: u64 = LOG_N) -> Vec<u8> needs { std.sys.Random } fails { ccsync.Fault } {
+    let file_key = random(16)?
+    let salt = random(16)?
+    let wrap = array(ccsync.scrypt.key(std.bytes.of_str(passphrase), labelled(salt), log_n)?)
+    let body = std.bytes.Bytes.new()
+    seal_piece(wrap, [0; 12], file_key, mut body)?
+    let header = "$VERSION-> scrypt ${b64(salt)} $log_n\n${b64(body)}\n---"
+    let mac = std.crypto.hmac_sha256(expand([], "header", file_key)?, std.bytes.of_str(header))
+
+    let nonce = random(16)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("$header ${b64(mac)}\n")
+    out.push_bytes(nonce)
+    let key = expand(nonce, "payload", file_key)?
+    let at: u64 = 0
+    let n: u64 = 0
+    while true {
+        let end = std.num.min(at + PIECE, plain.len())
+        seal_piece(key, piece_nonce(n, end == plain.len()), plain[at..end], mut out)?
+        if end == plain.len() { break }
+        at = end
+        n += 1
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn open(sealed: [u8], passphrase: str) -> Vec<u8> fails { ccsync.Fault } {
+    // The header is short; don't search a whole archive for its end.
+    let head: Vec<str> = []
+    let at: u64 = 0
+    while head.is_empty() || !head[head.len() - 1].starts_with("---") {
+        let start = at
+        while at < sealed.len() && at - start < 1024 && sealed[at] != '\n' { at += 1 }
+        if at == sealed.len() || sealed[at] != '\n' || head.len() > 64 { fail damaged() }
+        head.push(std.text.from_utf8_slice(sealed[start..at]) catch { std.Malformed { .. } => fail damaged() })
+        at += 1
+        if head.len() == 1 && "${head[0]}\n" != VERSION { fail damaged() }
+    }
+    let args = if head.len() >= 2 { head[1].split(" ") } else { [] }
+    if args.len() < 2 || args[0] != "->" || args[1] != "scrypt" { fail ccsync.fault("archive is not passphrase-encrypted") }
+    // A passphrase must be the only way in, so exactly one stanza: `-> scrypt <salt> <work>`.
+    if head.len() != 4 || args.len() != 4 { fail damaged() }
+    let salt = unb64(args[2])?
+    let body = unb64(head[2])?
+    let log_n = std.num.parse_u64(args[3]) catch { _ => fail damaged() }
+    if salt.len() != 16 || body.len() != 16 + TAG || "$log_n" != args[3] || log_n == 0 { fail damaged() }
+    if log_n > MAX_LOG_N { fail ccsync.fault("archive asks for too much work to decrypt (scrypt work factor $log_n; the limit is $MAX_LOG_N)") }
+
+    let wrap = array(ccsync.scrypt.key(std.bytes.of_str(passphrase), labelled(salt), log_n)?)
+    let file_key = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_open(wrap, [0; 12], [], body, mut file_key) catch {
+        _ => fail ccsync.fault("decryption failed (wrong passphrase?)")
+    }
+    let signed = "$VERSION${head[1]}\n${head[2]}\n---"
+    let mac = head[3]
+    if !mac.starts_with("--- ") { fail damaged() }
+    if !std.crypto.hmac_sha256_verify(expand([], "header", file_key)?, std.bytes.of_str(signed), unb64(mac[4..])?) { fail damaged() }
+
+    if sealed.len() < at + 16 + TAG { fail damaged() }
+    let key = expand(sealed[at..at + 16], "payload", file_key)?
+    at += 16
+    let out = std.bytes.Bytes.new()
+    let n: u64 = 0
+    while true {
+        let end = std.num.min(at + PIECE + TAG, sealed.len())
+        let last = end == sealed.len()
+        // Only an empty file ends in an empty piece. Truncating at a piece boundary fails to open,
+        // because the last piece is sealed under a different nonce.
+        if end - at < TAG || (n > 0 && end - at == TAG) { fail damaged() }
+        std.crypto.chacha20_poly1305_open(key, piece_nonce(n, last), [], sealed[at..end], mut out) catch { _ => fail damaged() }
+        if last { break }
+        at = end
+        n += 1
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn damaged() -> ccsync.Fault { ccsync.fault("not an age archive, or a damaged one") }
+
+priv fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { ccsync.Fault } {
+    std.sys.Random.bytes(n) catch { _ => fail ccsync.fault("the system gave no random bytes") }
+}
+
+priv fn labelled(salt: [u8]) -> Vec<u8> {
+    let out = std.bytes.of_str(LABEL)
+    out.append_copy(salt.to_vec())
+    out
+}
+
+priv fn expand(salt: [u8], info: str, ikm: [u8]) -> [u8; 32] fails { ccsync.Fault } {
+    let prk = std.crypto.hkdf_sha256_extract(salt, ikm)
+    array(std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str(info), 32) catch { _ => fail ccsync.fault("deriving a key failed") })
+}
+
+priv fn array(v: Vec<u8>) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = v[i] }
+    out
+}
+
+/// An 11-byte big-endian counter, then 1 on the last piece.
+priv fn piece_nonce(n: u64, last: bool) -> [u8; 12] {
+    let out: [u8; 12] = [0; 12]
+    for i in 0..8 { out[10 - i] = ((n >> (8 * i)) & 255).to_u8() }
+    if last { out[11] = 1 }
+    out
+}
+
+priv fn seal_piece(key: [u8; 32], nonce: [u8; 12], plain: [u8], mut out: std.bytes.Bytes) fails { ccsync.Fault } {
+    std.crypto.chacha20_poly1305_seal(key, nonce, [], plain, mut out) catch { _ => fail ccsync.fault("encryption failed") }
+}
+
+priv fn b64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .StandardNoPad) }
+
+priv fn unb64(s: str) -> Vec<u8> fails { ccsync.Fault } {
+    let out = std.enc.base64_decode_vec(std.bytes.of_str(s), .StandardNoPad) catch { std.Malformed { .. } => fail damaged() }
+    // One spelling per value, as the format demands.
+    if b64(out) != s { fail damaged() }
+    out
+}

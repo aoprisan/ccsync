@@ -26,3 +26,14 @@ pub fn secret_fault(rel: str, hint: str) -> Fault {
 pub fn integrity_fault(what: str) -> Fault {
     fault("staged snapshot failed integrity check: $what\n  the snapshot may be corrupt or tampered with; re-run `ccsync pull` or re-create it")
 }
+
+pub fn credential_fault(rel: str) -> Fault { fault("refusing to include credential file: $rel") }
+
+pub fn no_remote() -> Fault { fault("no remote configured; run `ccsync init --remote <git-url>`, or pass --remote") }
+
+/// Prints a line.
+pub fn say(line: str) needs { std.sys.Stdio } fails { Fault } {
+    std.sys.Stdio.write_out("$line\n") catch {
+        std.sys.IoError { kind, .. } => fail fault("writing output: ${kind.message()}")
+    }
+}

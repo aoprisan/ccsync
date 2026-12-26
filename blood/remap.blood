@@ -63,6 +63,18 @@ pub fn apply(data: str, ms: Vec<Mapping>, m: ccsync.manifest.Manifest) needs { s
     }
 }
 
+/// Rewrites the session files of another tool's staged home. Those tools don't encode paths into
+/// directory names, so only the contents change.
+pub fn rewrite_sessions(root: str, ms: Vec<Mapping>) needs { std.sys.Fs } fails { ccsync.Fault } {
+    if ms.is_empty() || !ccsync.disk.is_dir(root) { return }
+    for node in ccsync.disk.walk(root)? {
+        let rel = node.rel
+        if node.kind is .File && (rel.ends_with(".jsonl") || rel.ends_with(".yaml") || rel.ends_with(".yml")) {
+            rewrite_file(std.path.join(root, rel), ms, [])?
+        }
+    }
+}
+
 /// What the session directory `name` is called on this machine.
 pub fn new_name(name: str, raw: Vec<Mapping>, encoded: Vec<Mapping>, roots: Vec<ccsync.manifest.ProjectRoot>) -> str {
     let naive = ccsync.paths.decode_naive(name)

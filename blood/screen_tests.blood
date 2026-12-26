@@ -1,0 +1,116 @@
+/// The terminal interface without a terminal: keys in, drawn text out.
+namespace ccsync
+
+priv fn shown(s: ccsync.screen.State) -> str {
+    let app = tui.TestApp.new<ccsync.screen.Msg>(100, 30)
+    let _ = app.draw { mut v => ccsync.screen.draw(s, mut v) }
+    app.text()
+}
+
+priv fn row(kind: ccsync.backups.Kind, name: str) -> ccsync.backups.Backup {
+    ccsync.backups.Backup { kind, name: name.clone(), path: "/nowhere/$name" }
+}
+
+test "tabs, moving and themes" {
+    let s = ccsync.screen.State { loads: 1, archives: "/x/backups" }
+    let first = shown(s)
+    for want in ["What's backed up", "Local backups", "Upload", "Indexing ~/.claude", "q quit"] { assert first.contains(want) }
+
+    assert s.press(terminal.KEY_TAB, 0) == .Nothing
+    assert shown(s).contains("Loading local backups")
+    let _ = s.receive(.Listed { backups: [row(.Staged, "current staging"), row(.Git, "abc1234"), row(.Archive, "x.age")] })
+    let list = shown(s)
+    assert list.contains("local backups (3)") && list.contains("▌ [staged     ] current staging") && list.contains("  [git        ] abc1234")
+    // Up from the top wraps to the end.
+    let _ = s.press('k', 0)
+    assert s.selected == 2
+    let _ = s.press(terminal.KEY_DOWN, 0)
+    assert s.selected == 0
+
+    let _ = s.press(terminal.KEY_RIGHT, 0)
+    let up = shown(s)
+    assert up.contains("remote: (none") && up.contains("NOT set") && up.contains("/x/backups")
+    let _ = s.press(terminal.KEY_TAB, terminal.MOD_SHIFT)
+    assert s.tab == 1
+    let _ = s.press('t', 0)
+    assert s.light && s.status == "theme: Solarized Light"
+    assert s.press('q', 0) == .Quit
+}
+
+test "deleting takes a y, and keeps to the backup that was shown" {
+    let s = ccsync.screen.State { tab: 1 }
+    let _ = s.receive(.Listed { backups: [row(.Archive, "a.age"), row(.Git, "abc1234")] })
+    assert s.press('d', 0) == .Nothing
+    assert s.status.contains("delete a.age ?")
+    // Even `q` only cancels.
+    assert s.press('q', 0) == .Nothing
+    assert s.status == "delete cancelled"
+    let _ = s.press('d', 0)
+    // A refresh moves something else into its place.
+    let _ = s.receive(.Listed { backups: [row(.Archive, "b.age"), row(.Archive, "a.age")] })
+    assert s.press('y', 0) == .Delete
+    assert s.doomed == .Some(row(.Archive, "a.age"))
+
+    let git = ccsync.screen.State { tab: 1, backups: [row(.Git, "abc1234")] }
+    let _ = git.press(terminal.KEY_DELETE, 0)
+    assert git.doomed is .None && git.status == "git backups can't be deleted here"
+}
+
+test "one upload at a time" {
+    let s = ccsync.screen.State { tab: 2 }
+    assert s.press(terminal.KEY_ENTER, 0) == .Push
+    assert s.press(terminal.KEY_ENTER, 0) == .Nothing
+    assert s.status.contains("already running")
+    assert !s.receive(.Failed { why: "no remote" })
+    assert s.status == "error: no remote"
+    let _ = s.press('j', 0)
+    assert s.press(terminal.KEY_ENTER, 0) == .Export
+    // What it wrote belongs in the list.
+    assert s.receive(.Uploaded { said: "wrote it" })
+}
+
+test "names can't send escapes to the terminal, and long lists scroll" {
+    let s = ccsync.screen.State { tab: 1, backups: [row(.Archive, "a\u{1b}[31mred.age")] }
+    assert !shown(s).contains("\u{1b}")
+    s.backups.clear()
+    for i in 0..40 { s.backups.push(row(.Archive, "number-$i.age")) }
+    s.selected = 39
+    assert shown(s).contains("▌ [archive    ] number-39.age")
+}
+
+test "progress and the summary" {
+    assert ccsync.screen.progress(ccsync.snapshot.Progress { files_done: 1, files: 2 }).contains("[████████████████░░░░░░░░░░░░░░░░]  50%")
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = seed(t.path())?
+        let last = ccsync.snapshot.Progress {}
+        let m = ccsync.snapshot.build_watched(p, config()?, p.staging(), ccsync.snapshot.Options { dry_run: true }) { at => last = at }?
+        assert last.files > 0 && last.files_done == last.files
+        let lines = ccsync.screen.summary(m, p.claude)
+        assert lines[1].starts_with("${m.files.len()} files")
+        assert lines.len() > 4
+    }
+}
+
+test "every kind of backup is found, and deleted for good" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = seed(t.path())?
+        assert ccsync.backups.collect(p).is_empty()
+        snap(p)?
+        put(p.backups(), "old.tar.gz.age", "x")?
+        put(p.backups(), "ignored.txt", "x")?
+        put("${p.claude}.ccsync-backup-20260101-000000", "CLAUDE.md", "x")?
+        put("${p.claude}-other", "CLAUDE.md", "x")?
+        let all = ccsync.backups.collect(p)
+        let kinds: Vec<ccsync.backups.Kind> = []
+        for b in all { kinds.push(b.kind) }
+        assert kinds == [.Staged, .Archive, .Restore]
+        for b in all { ccsync.backups.delete(b)? }
+        assert ccsync.backups.collect(p).is_empty()
+        assert ccsync.disk.is_dir(p.claude) && ccsync.disk.is_dir("${p.claude}-other")
+        assert (try ccsync.backups.delete(row(.Git, "abc1234"))).is_err()
+    }
+}

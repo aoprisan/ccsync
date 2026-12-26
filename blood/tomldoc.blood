@@ -1,0 +1,271 @@
+/// TOML documents ccsync edits: Codex's `config.toml` and the profile store's `profile.toml`.
+/// They are held as [[ccsync.json.Json]], so merging and inspecting work as for JSON, and print
+/// byte for byte what the Rust ccsync writes (`toml::to_string_pretty`): the staged copy is hashed.
+namespace ccsync.tomldoc
+
+/// Scalars other than strings become a `.Literal` holding their canonical TOML spelling.
+pub fn parse(text: str, label: str) -> ccsync.json.Json fails { ccsync.Fault } {
+    let v = toml.parse_with(text, .V1_0) catch { e => fail ccsync.fault("parsing $label: line ${e.line}: ${e.msg}") }
+    of_value(v)
+}
+
+priv fn of_value(v: toml.Value) -> ccsync.json.Json {
+    match v {
+        .Str(s) => ccsync.json.string(s),
+        .Int(n) => ccsync.json.literal("$n"),
+        .Float(x) => ccsync.json.literal(float(x)),
+        .Bool(b) => ccsync.json.literal(if b { "true" } else { "false" }),
+        .DateTime { raw, .. } => ccsync.json.literal(datetime(raw)),
+        .Array { items } => {
+            let out: Vec<ccsync.json.Json> = []
+            for i in 0..items.len() { out.push(of_value(items[i])) }
+            ccsync.json.list(move out)
+        }
+        .Table { entries } => {
+            let out = ccsync.json.object()
+            for i in 0..entries.len() { out.set(entries[i].key, of_value(entries[i].value)) }
+            out
+        }
+    }
+}
+
+/// Always in full, never with an exponent, and always with a decimal point.
+pub fn float(x: f64) -> str {
+    let short = ""
+    std.text.push_f64_shortest(mut short, x)
+    if short == "NaN" { return "nan" }
+    if short.ends_with("inf") { return short }
+    let sign = ""
+    if short.starts_with("-") {
+        sign = "-"
+        short = short[1..].clone()
+    }
+    let exponent: i64 = 0
+    if (try std.text.find(short, "e")) is .Ok(at) {
+        exponent = std.num.parse_i64(short[at + 1..].clone()) ?? 0
+        short = short[..at].clone()
+    }
+    let whole = short.clone()
+    let part = ""
+    if (try std.text.find(short, ".")) is .Ok(at) {
+        whole = short[..at].clone()
+        part = short[at + 1..].clone()
+    }
+    while exponent > 0 {
+        if part.is_empty() {
+            whole.push("0")
+        } else {
+            whole.push(part[..1].clone())
+            part = part[1..].clone()
+        }
+        exponent -= 1
+    }
+    while exponent < 0 {
+        // The mantissa has a single digit left of its point.
+        part = "$whole$part"
+        whole = "0"
+        exponent += 1
+    }
+    while part.ends_with("0") { part = part[..part.len() - 1].clone() }
+    "$sign$whole.${if part.is_empty() { "0" } else { part }}"
+}
+
+/// `T` between date and time, `Z` in upper case, and no zeros at the end of a fraction.
+priv fn datetime(raw: str) -> str {
+    let s = std.text.ascii_upper_str(raw).replace(" ", "T")
+    let .Ok(dot) = (try std.text.find(s, ".")) else { return s }
+    let end = dot + 1
+    while end < s.len() && std.text.is_ascii_digit(s.byte(end)) { end += 1 }
+    // Nanoseconds are as fine as it goes.
+    let digits = s[dot + 1..std.num.min(end, dot + 10)].clone()
+    while digits.ends_with("0") { digits = digits[..digits.len() - 1].clone() }
+    "${s[..dot]}${if digits.is_empty() { "" } else { ".$digits" }}${s[end..]}"
+}
+
+pub fn pretty(doc: ccsync.json.Json) -> str {
+    let out = std.bytes.Bytes.new()
+    let first = true
+    table(mut out, [], doc, false, mut first)
+    std.text.from_utf8_lossy(out)
+}
+
+/// A non-empty array of nothing but tables prints as `[[name]]` sections.
+priv fn is_sections(v: ccsync.json.Json) -> bool {
+    if v.tag != .List || v.items.is_empty() { return false }
+    for x in v.items {
+        if x.tag != .Obj { return false }
+    }
+    true
+}
+
+priv fn table(mut out: std.bytes.Bytes, path: Vec<str>, t: ccsync.json.Json, in_array: bool, mut first: bool) {
+    let values: u64 = 0
+    for m in t.members {
+        if m.value.tag != .Obj && !is_sections(m.value) { values += 1 }
+    }
+    if path.is_empty() {
+        if values > 0 { first = false }
+    } else if in_array || values > 0 || t.members.is_empty() {
+        // A table holding only tables is implied by their headers.
+        if first { first = false } else { out.push_byte('\n') }
+        out.push_str(if in_array { "[[" } else { "[" })
+        for i in 0..path.len() {
+            if i > 0 { out.push_byte('.') }
+            key(mut out, path[i])
+        }
+        out.push_str(if in_array { "]]\n" } else { "]\n" })
+    }
+    for m in t.members {
+        if m.value.tag == .Obj || is_sections(m.value) { continue }
+        key(mut out, m.key)
+        out.push_str(" = ")
+        value(mut out, m.value)
+        out.push_byte('\n')
+    }
+    for m in t.members {
+        let inner = path.clone()
+        inner.push(m.key.clone())
+        if m.value.tag == .Obj {
+            table(mut out, inner, m.value, false, mut first)
+        } else if is_sections(m.value) {
+            for x in m.value.items { table(mut out, inner, x, true, mut first) }
+        }
+    }
+}
+
+priv fn value(mut out: std.bytes.Bytes, v: ccsync.json.Json) {
+    match v.tag {
+        .Literal => out.push_str(v.text),
+        .Str => text(mut out, v.text),
+        .List => {
+            out.push_byte('[')
+            if v.items.len() == 1 {
+                value(mut out, v.items[0])
+            } else if v.items.len() > 1 {
+                for x in v.items {
+                    out.push_str("\n    ")
+                    value(mut out, x)
+                    out.push_byte(',')
+                }
+                out.push_byte('\n')
+            }
+            out.push_byte(']')
+        }
+        .Obj => {
+            if v.members.is_empty() {
+                out.push_str("{}")
+                return
+            }
+            out.push_str("{ ")
+            for i in 0..v.members.len() {
+                if i > 0 { out.push_str(", ") }
+                key(mut out, v.members[i].key)
+                out.push_str(" = ")
+                value(mut out, v.members[i].value)
+            }
+            out.push_str(" }")
+        }
+    }
+}
+
+/// What a string contains that rules out a way of quoting it.
+@derive(Copy)
+priv struct Traits {
+    singles: u64 = 0
+    doubles: u64 = 0
+    /// Control characters other than tab and newline.
+    control: bool = false
+    backslash: bool = false
+    newline: bool = false
+    bare: bool = false
+}
+
+priv fn traits(s: str) -> Traits {
+    let t = Traits { bare: !s.is_empty() }
+    let singles: u64 = 0
+    let doubles: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '-' || c == '_') { t.bare = false }
+        singles = if c == '\'' { singles + 1 } else { 0 }
+        doubles = if c == '"' { doubles + 1 } else { 0 }
+        t.singles = std.num.max(t.singles, singles)
+        t.doubles = std.num.max(t.doubles, doubles)
+        if c == '\\' {
+            t.backslash = true
+        } else if c == '\n' {
+            t.newline = true
+        } else if c != '\t' && (c < 32 || c == 127) {
+            t.control = true
+        }
+    }
+    t
+}
+
+priv fn key(mut out: std.bytes.Bytes, s: str) {
+    let t = traits(s)
+    let control = t.control || t.newline
+    if t.bare {
+        out.push_str(s)
+    } else if !control && t.singles == 0 && (t.backslash || t.doubles > 0) {
+        out.push_str("'$s'")
+    } else {
+        escaped(mut out, s, false)
+    }
+}
+
+priv fn text(mut out: std.bytes.Bytes, s: str) {
+    let t = traits(s)
+    if !t.control && !t.backslash && t.doubles == 0 && !t.newline {
+        escaped(mut out, s, false)
+    } else if !t.control && t.singles == 0 && !t.newline {
+        out.push_str("'$s'")
+    } else if !t.control && !t.backslash && t.doubles <= 2 {
+        escaped(mut out, s, true)
+    } else if !t.control && t.singles <= 2 {
+        out.push_str(if t.newline { "'''\n" } else { "'''" })
+        out.push_str(s)
+        out.push_str("'''")
+    } else {
+        escaped(mut out, s, t.newline)
+    }
+}
+
+const HEX: [u8; 16] = b"0123456789ABCDEF"
+
+/// A basic string, or with `lines` a multi-line one.
+priv fn escaped(mut out: std.bytes.Bytes, s: str, lines: bool) {
+    let quotes = if lines { "\"\"\"" } else { "\"" }
+    out.push_str(quotes)
+    if lines && s.contains("\n") { out.push_byte('\n') }
+    let run: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' {
+            run += 1
+            if run > (if lines { 2 } else { 0 }) {
+                out.push_str("\\\"")
+                run = 0
+            } else {
+                out.push_byte(c)
+            }
+            continue
+        }
+        run = 0
+        match c {
+            8 => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str(if lines { "\n" } else { "\\n" }),
+            12 => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            '\\' => out.push_str("\\\\"),
+            c if c < 32 || c == 127 => {
+                out.push_str("\\u00")
+                out.push_byte(HEX[(c >> 4).to_u64()])
+                out.push_byte(HEX[(c & 15).to_u64()])
+            }
+            c => out.push_byte(c),
+        }
+    }
+    out.push_str(quotes)
+}

@@ -115,6 +115,13 @@ pub fn Json.take(mut j: Json, key: str) -> Json {
     if hit { std.mem.replace(mut j.members[at].value, null()) } else { null() }
 }
 
+/// Drops `key`, and says whether it was there.
+pub fn Json.remove(mut j: Json, key: str) -> bool {
+    let (at, hit) = slot(j.members, key)
+    if hit { let _ = (try j.members.remove(at)).is_ok() }
+    hit
+}
+
 /// Moves the object at `key` out to be edited and [[Json.set]] back; `{}` if it isn't one.
 pub fn Json.take_obj(mut j: Json, key: str) -> Json {
     let v = j.take(key)

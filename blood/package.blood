@@ -3,6 +3,15 @@ Package {
     version: "0.1.0"
     toolchain: "0.0.23"
     entry: "ccsync.main"
-    deps: [Dep { name: "regex", source: .Blood }, Dep { name: "toml", source: .Blood }]
+    // `std.os.Libc`, for the terminal interface; ccsync declares no C symbols of its own.
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "regex", source: .Blood },
+        Dep { name: "toml", source: .Blood },
+        Dep { name: "tar", source: .Blood },
+        // For the terminal interface: raw mode and the window size need libc.
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true },
+    ]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

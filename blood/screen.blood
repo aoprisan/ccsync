@@ -1,0 +1,429 @@
+/// `ccsync tui`: three tabs over the same calls the commands make. What would be backed up, the
+/// backups there are, and uploading.
+///
+/// [[State]] and [[draw]] are plain data and drawing, so tests run them without a terminal. The
+/// slow parts (scanning `~/.claude`, git, encryption) run on a worker thread, which gets [[Job]]s
+/// and answers with [[Msg]]s, so the keys always respond.
+namespace ccsync.screen
+
+const TABS: [str; 3] = ["What's backed up", "Local backups", "Upload"]
+
+const UPLOADS: [str; 2] = ["Push to git remote", "Export encrypted archive"]
+
+@derive(Eq, Show)
+pub enum Msg {
+    /// How far the scan is.
+    Scanned { at: ccsync.snapshot.Progress }
+    /// What a snapshot would hold.
+    Captured { lines: Vec<str> }
+    /// Why a snapshot would fail.
+    Refused { why: str }
+    Listed { backups: Vec<ccsync.backups.Backup> }
+    Uploaded { said: str }
+    Failed { why: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Job { Load, Push, Export }
+
+/// What a key press asks of the outside world.
+@derive(Copy, Eq, Show)
+pub enum Ask { Nothing, Quit, Load, Push, Export, Delete }
+
+/// The first tab.
+pub enum Capture {
+    Loading { at: ccsync.snapshot.Progress }
+    Ready { lines: Vec<str> }
+    Refused { why: str }
+}
+
+pub struct State {
+    pub remote: str = ""
+    pub archives: str = ""
+    pub has_passphrase: bool = false
+    pub light: bool = false
+    pub tab: u64 = 0
+    pub capture: Capture = .Loading { at: ccsync.snapshot.Progress {} }
+    pub backups: Vec<ccsync.backups.Backup> = []
+    pub selected: u64 = 0
+    /// Loads asked for and not finished.
+    pub loads: u64 = 0
+    pub upload: u64 = 0
+    pub uploading: bool = false
+    pub status: str = "↹ switch tabs · ↑/↓ move · d delete · r refresh · t theme · q quit"
+    /// The backup a `y` would delete. The backup itself, not its place in the list: a refresh can
+    /// move it in between.
+    pub doomed: Option<ccsync.backups.Backup> = .None
+}
+
+pub fn State.is_busy(s: State) -> bool { s.loads > 0 || s.uploading }
+
+/// Handles a key, and says what has to happen beyond the screen.
+pub fn State.press(mut s: State, code: u32, mods: u8) -> Ask {
+    if s.doomed is .Some(b) {
+        if code == 'y' || code == 'Y' { return .Delete }
+        s.status = "delete cancelled"
+        s.doomed = .None
+        return .Nothing
+    }
+    let back = code == terminal.KEY_LEFT || (code == terminal.KEY_TAB && mods & terminal.MOD_SHIFT != 0)
+    if code == 'q' || code == terminal.KEY_ESCAPE { return .Quit }
+    if back {
+        s.tab = (s.tab + 2) % 3
+    } else if code == terminal.KEY_TAB || code == terminal.KEY_RIGHT {
+        s.tab = (s.tab + 1) % 3
+    } else if code == terminal.KEY_DOWN || code == 'j' {
+        s.move_by(1)
+    } else if code == terminal.KEY_UP || code == 'k' {
+        s.move_by(-1)
+    } else if code == 'r' {
+        s.status = "refreshing…"
+        // One that is running will do.
+        if s.loads == 0 { return .Load }
+    } else if code == 't' {
+        s.light = !s.light
+        s.status = "theme: Solarized ${if s.light { "Light" } else { "Dark" }}"
+    } else if code == 'd' || code == terminal.KEY_DELETE {
+        s.arm_delete()
+    } else if code == terminal.KEY_ENTER && s.tab == 2 {
+        if s.uploading {
+            s.status = "an upload is already running…"
+            return .Nothing
+        }
+        s.uploading = true
+        s.status = "working…"
+        return if s.upload == 0 { .Push } else { .Export }
+    }
+    .Nothing
+}
+
+priv fn State.move_by(mut s: State, by: i64) {
+    let n = if s.tab == 1 { s.backups.len() } else { UPLOADS.len() }
+    if s.tab == 0 || n == 0 { return }
+    let at = if s.tab == 1 { s.selected } else { s.upload }
+    // Wraps around at both ends.
+    let to = (at.to_i64() + by + n.to_i64()).to_u64() % n
+    if s.tab == 1 { s.selected = to } else { s.upload = to }
+}
+
+priv fn State.arm_delete(mut s: State) {
+    if s.tab != 1 { return }
+    if s.backups.is_empty() {
+        s.status = "no backup selected"
+        return
+    }
+    let b = s.backups[s.selected].clone()
+    if !b.kind.can_delete() {
+        s.status = "${b.kind.label()} backups can't be deleted here"
+        return
+    }
+    s.status = "delete ${b.name} ?  press y to confirm, any key to cancel"
+    s.doomed = .Some(b)
+}
+
+/// Takes in an answer from the worker. True when the lists should be loaded again.
+pub fn State.receive(mut s: State, move msg: Msg) -> bool {
+    match move msg {
+        .Scanned { at } => { s.capture = .Loading { at } }
+        .Captured { lines } => { s.capture = .Ready { lines } }
+        .Refused { why } => { s.capture = .Refused { why } }
+        .Listed { backups } => {
+            s.backups = backups
+            if s.selected >= s.backups.len() { s.selected = if s.backups.is_empty() { 0 } else { s.backups.len() - 1 } }
+            if s.loads > 0 { s.loads -= 1 }
+        }
+        .Uploaded { said } => {
+            s.uploading = false
+            s.status = said
+            return true
+        }
+        .Failed { why } => {
+            s.uploading = false
+            s.status = "error: $why"
+        }
+    }
+    false
+}
+
+// ---- Drawing
+
+/// Solarized (https://ethanschoonover.com/solarized/): the accents are the same on both grounds.
+@derive(Copy)
+priv struct Palette {
+    ground: tui.Color
+    text: tui.Color
+    dim: tui.Color
+    title: tui.Color
+    accent: tui.Color = tui.Color.hex(0x2aa198)
+    error: tui.Color = tui.Color.hex(0xdc322f)
+}
+
+priv fn palette(light: bool) -> Palette {
+    if light {
+        return Palette { ground: tui.Color.hex(0xfdf6e3), text: tui.Color.hex(0x657b83), dim: tui.Color.hex(0x93a1a1), title: tui.Color.hex(0x586e75) }
+    }
+    Palette { ground: tui.Color.hex(0x002b36), text: tui.Color.hex(0x839496), dim: tui.Color.hex(0x586e75), title: tui.Color.hex(0x93a1a1) }
+}
+
+priv fn color_of(k: ccsync.backups.Kind) -> tui.Color {
+    tui.Color.hex(match k {
+        .Staged => 0xb58900,
+        .Git => 0x859900,
+        .Archive => 0xd33682,
+        .Restore => 0x268bd2,
+    })
+}
+
+priv fn panel(c: Palette, height: tui.Sizing) -> tui.Box {
+    tui.Box { background: c.ground, border: .Single, border_color: c.dim, width: .Fill, height, clip: true, padding: tui.Insets { left: 1, right: 1 } }
+}
+
+/// One line. Names, commit messages and errors come from elsewhere, so none is ever trusted not to
+/// hold terminal escapes.
+priv fn line(mut v: tui.View<Msg>, s: str, color: tui.Color, bold: bool = false) {
+    v.text_untrusted(s, tui.TextOptions { foreground: color, bold, width: .Fill })
+}
+
+/// Text that may be longer than the window is wide.
+priv fn prose(mut v: tui.View<Msg>, text: str, color: tui.Color) {
+    for l in text.lines() { v.text_untrusted(l, tui.TextOptions { foreground: color, width: .Fill, wrap: true, height: .Hug }) }
+}
+
+pub fn draw(s: State, mut v: tui.View<Msg>) {
+    let c = palette(s.light)
+    let rows = v.height().to_u64()
+    v.col(tui.Box { background: c.ground, width: .Fill, height: .Fill }) { mut v =>
+        v.row(panel(c, .Fixed { cells: 3 })) { mut v =>
+            line_of_tabs(s, c, mut v)
+        }
+        v.col(panel(c, .Fill)) { mut v =>
+            if s.tab == 0 {
+                draw_capture(s, c, mut v)
+            } else if s.tab == 1 {
+                draw_backups(s, c, rows, mut v)
+            } else {
+                draw_upload(s, c, mut v)
+            }
+        }
+        v.col(panel(c, .Fixed { cells: 3 })) { mut v => line(mut v, s.status, c.text) }
+    }
+}
+
+priv fn line_of_tabs(s: State, c: Palette, mut v: tui.View<Msg>) {
+    v.text("ccsync  ", tui.TextOptions { foreground: c.title, bold: true })
+    for i in 0..TABS.len() {
+        let on = i == s.tab
+        v.text(" ${TABS[i]} ", tui.TextOptions {
+            foreground: if on { c.ground } else { c.text },
+            background: if on { c.accent } else { c.ground },
+            bold: on,
+        })
+        v.text(" ", tui.TextOptions { foreground: c.dim })
+    }
+}
+
+priv fn draw_capture(s: State, c: Palette, mut v: tui.View<Msg>) {
+    line(mut v, "what would be backed up", c.title, true)
+    match s.capture {
+        .Loading { at } => prose(mut v, progress(at), c.text),
+        .Ready { lines } => { for l in lines { line(mut v, l, c.text) } }
+        .Refused { why } => prose(mut v, "snapshot would abort:\n\n$why", c.error),
+    }
+}
+
+/// How far the scan is, in words and as a bar.
+pub fn progress(at: ccsync.snapshot.Progress) -> str {
+    if at.files == 0 { return "Indexing ~/.claude …\n\n  walking files & scanning for secrets" }
+    let percent = at.files_done * 100 / at.files
+    let full = percent * 32 / 100
+    "Indexing ~/.claude … (scanning for secrets)\n\n[${"█".repeat(full)}${"░".repeat(32 - full)}]  $percent%\n\n${at.files_done} / ${at.files} files"
+}
+
+priv fn draw_backups(s: State, c: Palette, rows: u64, mut v: tui.View<Msg>) {
+    if s.backups.is_empty() {
+        line(mut v, "local backups", c.title, true)
+        prose(mut v, if s.loads > 0 {
+            "Loading local backups …\n\n(enumerating staging, git history, and archives)"
+        } else {
+            "No local backups found yet.\n\nUse the Upload tab to push to git or write an encrypted archive."
+        }, c.text)
+        return
+    }
+    line(mut v, "local backups (${s.backups.len()})", c.title, true)
+    // Two lines each, in what the tabs, the status, the borders and the title leave.
+    let fit = if rows > 11 { (rows - 9) / 2 } else { 1 }
+    let first = if s.selected < fit { 0 } else { s.selected + 1 - fit }
+    for i in first..std.num.min(first + fit, s.backups.len()) {
+        let b = s.backups[i]
+        let on = i == s.selected
+        let mark = if on { "▌ " } else { "  " }
+        let kind = b.kind.label()
+        let head = "$mark[$kind${" ".repeat(11 - kind.len())}] ${b.name}"
+        let more = "$mark    ${if b.when.is_empty() { "—" } else { b.when }}  ·  ${b.detail}"
+        if on {
+            for l in [head, more] {
+                v.text_untrusted(l, tui.TextOptions { foreground: c.ground, background: c.accent, bold: true, width: .Fill })
+            }
+        } else {
+            line(mut v, head, color_of(b.kind))
+            line(mut v, more, c.dim)
+        }
+    }
+}
+
+priv fn draw_upload(s: State, c: Palette, mut v: tui.View<Msg>) {
+    line(mut v, "upload (Enter to run)", c.title, true)
+    for i in 0..UPLOADS.len() {
+        let on = i == s.upload
+        line(mut v, "${if on { "▌ " } else { "  " }}${UPLOADS[i]}", if on { c.accent } else { c.text }, on)
+    }
+    let remote = if s.remote.is_empty() { "(none — set with `ccsync init --remote …`)" } else { s.remote.clone() }
+    prose(mut v, "\nEach action first captures a fresh snapshot of ~/.claude, then:\n\n• Push to git remote → commits & pushes to the configured remote.\n    remote: $remote\n\n• Export encrypted archive → writes a timestamped .tar.gz.age into\n    ${s.archives}\n    CCSYNC_PASSPHRASE: ${if s.has_passphrase { "set" } else { "NOT set — export will fail" }}", c.text)
+}
+
+// ---- Running
+
+/// A manifest as the first tab shows it: totals, then one line per top-level component.
+pub fn summary(m: ccsync.manifest.Manifest, source: str) -> Vec<str> {
+    let total: u64 = 0
+    let count: Map<str, u64> = Map.new()
+    let size: Map<str, u64> = Map.new()
+    for f in m.files {
+        let top = ccsync.restore.top_of(f.rel_path)
+        total += f.size
+        let _ = count.put(top.clone(), (count.lookup(top) ?? 0) + 1)
+        let _ = size.put(top.clone(), (size.lookup(top) ?? 0) + f.size)
+    }
+    let out: Vec<str> = [
+        "source: $source",
+        "${m.files.len()} files · ${ccsync.human_size(total)} · ${m.project_roots.len()} session root(s)",
+        "",
+        "included:",
+    ]
+    if m.files.is_empty() { out.push("  (nothing — ~/.claude is empty or fully excluded)") }
+    let tops: Vec<str> = []
+    for top in count.keys_view() { tops.push(top.clone()) }
+    tops.sort()
+    for top in tops {
+        out.push("  $top  —  ${count.lookup(top) ?? 0} file(s), ${ccsync.human_size(size.lookup(top) ?? 0)}")
+    }
+    out
+}
+
+/// Snapshots and publishes: git for `.Push`, else a new archive. Says what it did.
+pub fn publish(p: ccsync.paths.Places, c: ccsync.config.Config, job: Job) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { ccsync.Fault } {
+    let staging = p.staging()
+    if job == .Export {
+        let pass = ccsync.archive.passphrase()?
+        let _ = ccsync.snapshot.build(p, c, staging, ccsync.snapshot.Options {})?
+        let out = std.path.join(p.backups(), ccsync.service.archive_name(ccsync.service.now()))
+        ccsync.archive.create(staging, out, pass)?
+        return "wrote encrypted archive to $out"
+    }
+    let url = c.remote.clone() ?? { fail ccsync.no_remote() }
+    let _ = ccsync.snapshot.build(p, c, staging, ccsync.snapshot.Options {})?
+    ccsync.git.push(p, url, staging, c.machine)?
+    "pushed snapshot to $url"
+}
+
+priv fn reply(answers: std.sync.Channel<Msg>, waker: terminal.Waker, move msg: Msg) needs { terminal.TermWakeSys } {
+    let _ = answers.send(move msg)
+    let _ = waker.wake()
+}
+
+/// Does the jobs in order until the channel closes, answering what comes of each.
+priv fn work(p: ccsync.paths.Places, c: ccsync.config.Config, jobs: std.sync.Channel<Job>, answers: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, terminal.TermWakeSys } {
+    while true {
+        let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+        if job != .Load {
+            let answer = try { Msg.Uploaded { said: publish(p, c, job)? } } catch { ccsync.Fault { msg } => Msg.Failed { why: msg } }
+            reply(answers, waker, move answer)
+            continue
+        }
+        let last: u64 = 101
+        match move (try ccsync.snapshot.build_watched(p, c, p.staging(), ccsync.snapshot.Options { dry_run: true }) { at =>
+            // A hundred redraws are plenty, however many files there are.
+            let percent = if at.files == 0 { 100 } else { at.files_done * 100 / at.files }
+            if percent != last {
+                last = percent
+                reply(answers, waker, .Scanned { at })
+            }
+        }) {
+            .Ok(m) => reply(answers, waker, .Captured { lines: summary(m, p.claude) }),
+            .Err(e) => reply(answers, waker, .Refused { why: e.msg }),
+        }
+        reply(answers, waker, .Listed { backups: ccsync.backups.collect(p) })
+    }
+}
+
+/// Opens the interface and returns once the user quits.
+pub fn run(p: ccsync.paths.Places, c: ccsync.config.Config) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } fails { ccsync.Fault } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { fail ccsync.fault("`ccsync tui` needs a terminal") }
+    let state = State {
+        remote: c.remote.clone() ?? "",
+        archives: p.backups(),
+        has_passphrase: (try ccsync.archive.passphrase()).is_ok(),
+        loads: 1,
+    }
+    let config = tui.RunConfig { mouse: false, title: "ccsync" }
+    let rt = tui.Runtime.new<Msg>(80, 24, .Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    let waker = wake.waker()
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    let answers: std.sync.Channel<Msg> = std.sync.Channel.unbounded()
+    let _ = jobs.send(.Load)
+    let status = scope {
+        let worker = fork { work(p, c, jobs, answers, waker) }
+        let status = tui.run(mut rt, mut state, config, wake, answers,
+            { mut s, mut v => draw(s, mut v) },
+            { mut s, move msg =>
+                if s.receive(move msg) {
+                    s.loads += 1
+                    let _ = jobs.send(.Load)
+                }
+                tui.Action.Redraw
+            },
+            { mut s, ev, _ => on_event(mut s, ev, jobs) },
+        )
+        std.sync.Channel.close(jobs)
+        // The terminal is itself again by now. Don't make quitting wait for a scan or a push:
+        // both build beside what they replace, so stopping halfway leaves the old state.
+        if state.is_busy() { std.sys.Process.exit(if status == 0 { 0 } else { 1 }) }
+        let _ = std.tasks.Task.join(move worker)
+        status
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move answers)
+    terminal.WakeChannel.close(move wake)
+    if status != 0 { fail ccsync.fault("the terminal was lost") }
+}
+
+priv fn on_event(mut s: State, ev: terminal.Event, jobs: std.sync.Channel<Job>) -> tui.Action needs { std.sys.Fs } {
+    let (code, mods) = match ev {
+        .Key { code, mods, kind, .. } => {
+            // Ctrl-C and its like stay with the runtime, which quits.
+            if kind == terminal.KEY_RELEASE || mods & (terminal.MOD_CTRL | terminal.MOD_ALT) != 0 { return .None }
+            (code, mods)
+        }
+        _ => return .None,
+    }
+    match s.press(code, mods) {
+        .Nothing => {}
+        .Quit => return .Quit
+        .Load => { s.loads += 1; let _ = jobs.send(.Load) }
+        .Push => { let _ = jobs.send(.Push) }
+        .Export => { let _ = jobs.send(.Export) }
+        .Delete => {
+            if s.doomed is .Some(b) {
+                s.status = match (try ccsync.backups.delete(b)) {
+                    .Ok(_) => "deleted ${b.name}",
+                    .Err(e) => "error: ${e.msg}",
+                }
+            }
+            s.doomed = .None
+            s.loads += 1
+            let _ = jobs.send(.Load)
+        }
+    }
+    .Redraw
+}

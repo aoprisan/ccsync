@@ -188,11 +188,12 @@ snapshot ──> (git push | archive create) ──> [transport] ──> (git pu
 
 ## Blood port (`blood/`)
 
-A port of the core pipeline (no archives, profiles commands, layers, TUI or service) to Blood
-0.0.23; see `blood/README.md`. It shares the config, staging, manifest and repo formats, and the
-invariants above apply to it too. When you change a format, a secret pattern, the encoding or an
-executables gate in `src/`, change it in `blood/` as well, then run `blood/tests/parity.py`,
-which compares both binaries. Before calling Blood code done, run
+A port of every command to Blood 0.0.23; see `blood/README.md`. It shares the config, staging,
+manifest, profile store, archive and repo formats, and the invariants above apply to it too. Its
+modules mirror `src/`, except that `screen.blood` is the TUI, `installer.blood` is `install`, and
+`age.blood`/`scrypt.blood` replace the `age` crate. When you change a command, a format, a secret
+pattern, the encoding or an executables gate in `src/`, change it in `blood/` as well, then run
+`blood/tests/parity.py`, which compares both binaries (use a release build of the Rust one). Before calling Blood code done, run
 `blood check --all-errors && blood test && blood lint` in `blood/`.
 
 ## Conventions

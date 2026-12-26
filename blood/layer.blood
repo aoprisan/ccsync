@@ -1,0 +1,62 @@
+/// Read-only shared layers (`[[layers]]` in the config), such as a team's skills repo: `pull`
+/// clones or updates `<config>/ccsync/layers/<name>`, and `apply` copies the declared components
+/// into `~/.claude`. Nothing is ever pushed back. A layer is somebody else's repository, so
+/// everything it would write is vetted first, like a snapshot of this machine's own files.
+namespace ccsync.layer
+
+pub fn find(c: ccsync.config.Config, name: str) -> view ccsync.config.Layer fails { ccsync.Fault } {
+    let known: Vec<str> = []
+    for i in 0..c.layers.len() {
+        if c.layers[i].label == name { return c.layers[i] }
+        known.push(c.layers[i].label.clone())
+    }
+    fail ccsync.fault("no [[layers]] entry named \"$name\" in the config (have: ${std.text.join(known, ", ")})")
+}
+
+pub fn checkout(p: ccsync.paths.Places, name: str) -> str fails { ccsync.Fault } {
+    if !ccsync.profile.is_name(name) { fail ccsync.fault("invalid layer name \"$name\": use letters, digits, '-', '_'") }
+    std.path.join(p.layers(), name)
+}
+
+pub fn pull(p: ccsync.paths.Places, l: ccsync.config.Layer) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { ccsync.Fault } {
+    let dir = checkout(p, l.label)?
+    if l.remote.is_empty() { fail ccsync.fault("layer \"${l.label}\" has no remote configured") }
+    ccsync.git.clone_or_update(l.remote, dir) catch { e => fail ccsync.fault("pulling layer \"${l.label}\": ${e.msg}") }
+}
+
+/// What the user already agreed to, with `--yes` and `--allow-secrets`.
+@derive(Copy)
+pub struct Consent {
+    pub hooks: bool = false
+    pub secrets: bool = false
+}
+
+/// Adds the layer's declared components to `~/.claude`, and returns the paths written.
+pub fn apply(p: ccsync.paths.Places, c: ccsync.config.Config, l: ccsync.config.Layer, agreed: Consent) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { ccsync.Fault } {
+    let dir = checkout(p, l.label)?
+    if !ccsync.disk.is_dir(dir) { fail ccsync.fault("layer \"${l.label}\" has no checkout yet; run `ccsync layer pull` first") }
+    if l.components.is_empty() {
+        fail ccsync.fault("layer \"${l.label}\" declares no components; add e.g. components = [\"skills\"]")
+    }
+    let o = ccsync.restore.Options { yes: agreed.hooks, only: l.components.clone() }
+
+    // Vet exactly what would be copied, before any of it is.
+    let scanner = ccsync.redact.Scanner.new()?
+    for n in ccsync.disk.walk(dir)? {
+        if !(n.kind is .File) || !o.wants(ccsync.restore.top_of(n.rel)) { continue }
+        let path = std.path.join(dir, n.rel)
+        if ccsync.redact.is_credential(ccsync.redact.leaf(n.rel)) {
+            fail ccsync.credential_fault("$path (in layer \"${l.label}\")")
+        }
+        if agreed.secrets || !ccsync.redact.is_scanned(n.rel) { continue }
+        if scanner.scan(std.text.from_utf8_lossy(ccsync.disk.read(path)?)) is .Some(hint) {
+            fail ccsync.secret_fault("$path (in layer \"${l.label}\")", hint)
+        }
+    }
+    // Hooks are code, and a shared repo must not install them unseen.
+    if c.confirm_hooks && !agreed.hooks && o.wants("settings.json") {
+        let commands = ccsync.restore.new_settings_commands(dir, p.claude)?
+        if commands.len() > 0 { ccsync.restore.confirm(commands)? }
+    }
+    ccsync.restore.apply_layer(dir, p, c, o)?
+}

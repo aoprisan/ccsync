@@ -1,0 +1,107 @@
+/// Encryption against published vectors, and archives that must not unpack.
+namespace ccsync
+
+priv fn hex(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes { out.push_hex_u64(b.to_u64(), 2) }
+    out
+}
+
+test "scrypt matches RFC 7914" {
+    // The RFC's other vectors use a different r or p, which age never does.
+    let got = ccsync.scrypt.derive(std.bytes.of_str("pleaseletmein"), std.bytes.of_str("SodiumChloride"), 14, 64)?
+    assert hex(got) == "7023bdcb3afd7348461c06cd81fd38ebfda8fbba904f8e3ea9b543f6545da1f2d5432955613f0fcf62d49705242a9af9e61e85dc0d651e40dfcf017b45575887"
+}
+
+test "age round trips every piece boundary, and only with the passphrase" {
+    provide { std.sys.Host } {
+        for n in [0u64, 1, 65535, 65536, 65537, 131072] {
+            let plain: Vec<u8> = []
+            for i in 0..n { plain.push((i % 251).to_u8()) }
+            assert ccsync.age.open(ccsync.age.seal(plain, "pw", 10)?, "pw")? == plain
+        }
+        let sealed = ccsync.age.seal(std.bytes.of_str("hello"), "pw", 10)?
+        assert message(try { let _ = ccsync.age.open(sealed, "PW")? }) == "decryption failed (wrong passphrase?)"
+        // Flip one byte of the payload, cut the end off, and truncate the header.
+        let bad = sealed.clone()
+        let last = bad.len() - 1
+        bad[last] = bad[last] ^ 1
+        assert (try ccsync.age.open(bad, "pw")).is_err()
+        assert (try ccsync.age.open(sealed[..last], "pw")).is_err()
+        assert (try ccsync.age.open(sealed[..60], "pw")).is_err()
+        assert (try ccsync.age.open([], "pw")).is_err()
+    }
+}
+
+test "a file cut at a piece boundary is refused" {
+    provide { std.sys.Host } {
+        let plain: Vec<u8> = []
+        for _ in 0..70000 { plain.push(7) }
+        let sealed = ccsync.age.seal(plain, "pw", 10)?
+        let tail = 70000 - 65536 + 16
+        assert message(try { let _ = ccsync.age.open(sealed[..sealed.len() - tail], "pw")? }).contains("damaged")
+    }
+}
+
+test "a file can't demand unbounded work" {
+    let file = "age-encryption.org/v1\n-> scrypt AAAAAAAAAAAAAAAAAAAAAA 40\n${"A".repeat(43)}\n--- x\n"
+    let why = message(try { let _ = ccsync.age.open(std.bytes.of_str(file), "pw")? })
+    assert why.contains("too much work")
+    let other = "age-encryption.org/v1\n-> X25519 abc\nxyz\n--- x\n"
+    assert message(try { let _ = ccsync.age.open(std.bytes.of_str(other), "pw")? }) == "archive is not passphrase-encrypted"
+}
+
+test "an archive keeps bytes and modes, and imports as a pulled snapshot" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let a = seed(t.path())?
+        put(a.claude, "skills/a/run.sh", "#!/bin/sh\n")?
+        snap(a)?
+        let chmod = std.sys.command("chmod")
+        chmod.args = ["755", std.path.join(a.staging(), "data/skills/a/run.sh")]
+        let _ = std.sys.Process.run_status(chmod)?
+        let file = t.join("out/x.tar.gz.age")?
+        ccsync.archive.create(a.staging(), file, "pw")?
+        assert std.sys.Fs.stat(file)?.mode.to_u32() & 511 == 384
+
+        let b = ccsync.paths.Places.at(t.join("bob")?)
+        ccsync.archive.extract(file, b.staging(), "pw")?
+        ccsync.restore.verify(std.path.join(b.staging(), "data"), ccsync.manifest.read(b.staging())?)?
+        assert std.sys.Fs.stat(std.path.join(b.staging(), "data/skills/a/run.sh"))?.mode.to_u32() & 73 != 0
+        assert ccsync.disk.read_text(ccsync.paths.pulled_marker(b.staging()))? == "archive $file"
+
+        // A failed import leaves what was staged.
+        assert (try ccsync.archive.extract(file, b.staging(), "wrong")).is_err()
+        ccsync.manifest.read(b.staging())?
+        assert ccsync.disk.list(b.own)?.len() == 1
+    }
+}
+
+test "hostile archive entries are refused" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let dest = t.join("in/dest")?
+        ccsync.disk.make_dir(dest)?
+        let loose = tar.Options.raw()
+        loose.validate_paths = false
+        let bad: Vec<tar.Header> = [
+            tar.Header.file("../out", 1),
+            tar.Header.file("/tmp/ccsync-out", 1),
+            tar.Header.file("data/../../out", 1),
+            tar.Header.symlink("data/link", "/etc/passwd"),
+            tar.Header.hardlink("data/hard", "/etc/passwd"),
+        ]
+        for h in bad {
+            let raw: Vec<u8> = []
+            let w = tar.Writer.with_options(loose)
+            let body: Vec<u8> = if h.size == 1 { [120] } else { [] }
+            w.write_entry(h, body, mut raw)?
+            tar.Writer.finish(move w, mut raw)?
+            assert (try ccsync.archive.unpack(raw, dest)).is_err()
+            assert ccsync.disk.list(dest)?.is_empty() || !ccsync.disk.exists(std.path.join(dest, "data/link"))
+            assert !ccsync.disk.exists(t.join("in/out")?) && !ccsync.disk.exists("/tmp/ccsync-out")
+        }
+    }
+}

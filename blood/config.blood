@@ -1,5 +1,5 @@
-/// `config.toml`, shared with the Rust ccsync. Keys this version has no use for (`[service]`,
-/// `[[layers]]`, ...) are left alone: edits go into the text, never through a re-serialization.
+/// `config.toml`, shared with the Rust ccsync. Edits go into the text, never through a
+/// re-serialization, so comments and unknown keys survive.
 namespace ccsync.config
 
 /// What `ccsync init` writes, and the value of every key a config file leaves out.
@@ -92,10 +92,42 @@ pub struct Config {
     pub remap: Vec<ccsync.remap.Mapping>
     /// Whether the profile store travels with snapshots.
     pub profiles_sync: bool
-    /// `service.allow_secrets`: what `diff` assumes a snapshot was taken with.
-    pub allow_secrets: bool
-    /// `codex` / `copilot` when enabled, which this version can't capture.
-    pub other_tools: Vec<str>
+    /// Top-level components of `~/.claude` a profile owns.
+    pub profile_components: Vec<str>
+    /// Whether a profile also owns the user-scope MCP servers.
+    pub profile_mcp: bool
+    pub service: Service
+    pub layers: Vec<Layer>
+    pub codex: ccsync.tools.Settings
+    pub copilot: ccsync.tools.Settings
+}
+
+/// `[service]`: the background backups of `ccsync daemon`.
+pub struct Service {
+    /// Off by default, so an upgrade never starts publishing by itself.
+    pub enabled: bool = false
+    pub interval_minutes: u64 = 60
+    /// Write an encrypted archive instead of pushing to the git remote.
+    pub archive: bool = false
+    /// Where archives go; [[ccsync.paths.Places.backups]] when unset.
+    pub backup_dir: Option<str> = .None
+    /// Also what `diff` assumes a snapshot was taken with.
+    pub allow_secrets: bool = false
+}
+
+/// One `[[layers]]` entry: a git repo whose declared components `layer apply` copies into
+/// `~/.claude`. Never pushed to.
+pub struct Layer {
+    pub label: str
+    pub remote: str
+    pub components: Vec<str>
+}
+
+pub fn Config.tool(c: Config, t: ccsync.tools.Tool) -> view ccsync.tools.Settings {
+    match t {
+        .Codex => c.codex,
+        .Copilot => c.copilot,
+    }
 }
 
 priv fn wrong(key: str, want: str) -> ccsync.Fault { ccsync.fault("config: `$key` must be $want") }
@@ -151,6 +183,53 @@ priv fn remaps(t: toml.Value, mut into: Vec<ccsync.remap.Mapping>) fails { ccsyn
     }
 }
 
+priv fn tool_settings(t: toml.Value, tool: ccsync.tools.Tool) -> ccsync.tools.Settings fails { ccsync.Fault } {
+    let mine = table(t, tool.label())?
+    let s = ccsync.tools.Settings { enabled: false, include: [], exclude: [] }
+    flag(mine, "enabled", mut s.enabled)?
+    // A list in the config replaces the tool's default one.
+    if mine.get("include") is .None { s.include = tool.default_include() }
+    if mine.get("exclude") is .None { s.exclude = tool.default_exclude() }
+    extend(mine, "include", mut s.include)?
+    extend(mine, "exclude", mut s.exclude)?
+    s
+}
+
+priv fn service_settings(t: toml.Value) -> Service fails { ccsync.Fault } {
+    let mine = table(t, "service")?
+    let s = Service {}
+    flag(mine, "enabled", mut s.enabled)?
+    flag(mine, "allow_secrets", mut s.allow_secrets)?
+    s.backup_dir = text(mine, "backup_dir")?
+    match mine.get("interval_minutes") {
+        .None => {}
+        .Some(.Int { v }) if v >= 0 => { s.interval_minutes = v.to_u64() }
+        .Some(_) => fail wrong("interval_minutes", "a whole number of minutes"),
+    }
+    if text(mine, "destination")? is .Some(to) {
+        if to != "git" && to != "archive" { fail wrong("destination", "\"git\" or \"archive\"") }
+        s.archive = to == "archive"
+    }
+    s
+}
+
+priv fn layer_list(t: toml.Value) -> Vec<Layer> fails { ccsync.Fault } {
+    let out: Vec<Layer> = []
+    match t.get("layers") {
+        .None => {}
+        .Some(.Array { items }) => {
+            for item in items {
+                if !(item is .Table { .. }) { fail wrong("layers", "a list of tables") }
+                let l = Layer { label: text(item, "name")? ?? "", remote: text(item, "remote")? ?? "", components: [] }
+                extend(item, "components", mut l.components)?
+                out.push(l)
+            }
+        }
+        .Some(_) => fail wrong("layers", "a list of tables"),
+    }
+    out
+}
+
 /// Directory name for a machine id: letters, digits, `-`, `_` and `.`, with no dots at the ends.
 pub fn sanitize_id(raw: str) -> str {
     let out = std.bytes.Bytes.new()
@@ -178,8 +257,12 @@ pub fn parse(source: str, hostname: str) -> Config fails { ccsync.Fault } {
         machine: "",
         remap: [],
         profiles_sync: true,
-        allow_secrets: false,
-        other_tools: [],
+        profile_components: [],
+        profile_mcp: true,
+        service: Service {},
+        layers: [],
+        codex: ccsync.tools.Settings { enabled: false, include: [], exclude: [] },
+        copilot: ccsync.tools.Settings { enabled: false, include: [], exclude: [] },
     }
     let t = toml.parse(source) catch { e => fail ccsync.fault("parsing config: line ${e.line}: ${e.msg}") }
     let base = toml.parse(DEFAULT) catch { e => fail ccsync.fault("built-in config: ${e.msg}") }
@@ -203,13 +286,14 @@ pub fn parse(source: str, hostname: str) -> Config fails { ccsync.Fault } {
     c.machine_id = text(t, "machine_id")?
     c.machine = sanitize_id(c.machine_id.clone() ?? hostname.clone())
     remaps(t, mut c.remap)?
-    flag(table(t, "profiles")?, "sync", mut c.profiles_sync)?
-    flag(table(t, "service")?, "allow_secrets", mut c.allow_secrets)?
-    for tool in ["codex", "copilot"] {
-        let on = false
-        flag(table(t, tool)?, "enabled", mut on)?
-        if on { c.other_tools.push(tool.clone()) }
-    }
+    let profiles = table(t, "profiles")?
+    flag(profiles, "sync", mut c.profiles_sync)?
+    flag(profiles, "include_user_mcp", mut c.profile_mcp)?
+    extend(if profiles.get("components") is .Some(_) { profiles } else { table(base, "profiles")? }, "components", mut c.profile_components)?
+    c.service = service_settings(t)?
+    c.layers = layer_list(t)?
+    c.codex = tool_settings(t, .Codex)?
+    c.copilot = tool_settings(t, .Copilot)?
 
     let mine = table(table(t, "machines")?, c.machine)?
     extend(mine, "include_extra", mut c.include)?

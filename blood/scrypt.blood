@@ -1,0 +1,94 @@
+/// scrypt (RFC 7914), which the standard library lacks. Only what age needs: r = 8, p = 1.
+/// Checked against the RFC's vectors, but, like the rest of Blood's cryptography, not audited.
+namespace ccsync.scrypt
+
+/// Block size: each step works on 32 * R words of 32 bits (1 KiB).
+const R: u64 = 8
+
+const WORDS: u64 = 256
+
+/// Derives a 32-byte key. Uses `2^log_n` KiB of memory, so callers bound `log_n`.
+pub fn key(password: [u8], salt: [u8], log_n: u64) -> Vec<u8> fails { ccsync.Fault } {
+    derive(password, salt, log_n, 32)?
+}
+
+/// [[key]] with any output length, as the RFC's test vectors need.
+pub fn derive(password: [u8], salt: [u8], log_n: u64, len: u64) -> Vec<u8> fails { ccsync.Fault } {
+    if log_n == 0 || log_n > 24 { fail ccsync.fault("unsupported scrypt work factor $log_n") }
+    let b = stretch(password, salt, WORDS * 4)?
+    let x: Vec<u32> = []
+    for i in 0..WORDS {
+        let at = i * 4
+        x.push(b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24))
+    }
+    mix(mut x, 1u64 << log_n)
+    let mixed: Vec<u8> = []
+    for w in x {
+        mixed.push((w & 255).to_u8())
+        mixed.push(((w >> 8) & 255).to_u8())
+        mixed.push(((w >> 16) & 255).to_u8())
+        mixed.push((w >> 24).to_u8())
+    }
+    stretch(password, mixed, len)?
+}
+
+priv fn stretch(password: [u8], salt: [u8], len: u64) -> Vec<u8> fails { ccsync.Fault } {
+    std.crypto.pbkdf2_hmac_sha256(password, salt, 1, len) catch { _ => fail ccsync.fault("deriving a key failed") }
+}
+
+/// ROMix: writes `n` successive states down, then reads them back in an order that depends on the
+/// state, so that computing it without the memory is slow.
+priv fn mix(mut x: Vec<u32>, n: u64) {
+    let v: Vec<u32> = Vec.with_capacity(n * WORDS)
+    let y: Vec<u32> = []
+    for _ in 0..WORDS { y.push(0) }
+    for _ in 0..n {
+        v.append_copy(x)
+        block_mix(mut x, mut y)
+    }
+    for _ in 0..n {
+        // Integerify: the first word of the last 64-byte block, modulo n (a power of two).
+        let base = (x[(2 * R - 1) * 16].to_u64() & (n - 1)) * WORDS
+        for i in 0..WORDS { x[i] = x[i] ^ v[base + i] }
+        block_mix(mut x, mut y)
+    }
+}
+
+/// BlockMix: chains Salsa20/8 over the 16 blocks, then puts the even ones first.
+priv fn block_mix(mut x: Vec<u32>, mut y: Vec<u32>) {
+    let t: [u32; 16] = [0; 16]
+    for i in 0..16 { t[i] = x[(2 * R - 1) * 16 + i] }
+    for block in 0..2 * R {
+        for i in 0..16 { t[i] = t[i] ^ x[block * 16 + i] }
+        salsa(mut t)
+        let to = if block % 2 == 0 { block / 2 } else { R + block / 2 }
+        for i in 0..16 { y[to * 16 + i] = t[i] }
+    }
+    for i in 0..WORDS { x[i] = y[i] }
+}
+
+/// Salsa20/8, in place.
+@overflow(wrap)
+priv fn salsa(mut b: [u32; 16]) {
+    let x: [u32; 16] = [0; 16]
+    for i in 0..16 { x[i] = b[i] }
+    for _ in 0..4 {
+        quarter(mut x, 0, 4, 8, 12)
+        quarter(mut x, 5, 9, 13, 1)
+        quarter(mut x, 10, 14, 2, 6)
+        quarter(mut x, 15, 3, 7, 11)
+        quarter(mut x, 0, 1, 2, 3)
+        quarter(mut x, 5, 6, 7, 4)
+        quarter(mut x, 10, 11, 8, 9)
+        quarter(mut x, 15, 12, 13, 14)
+    }
+    for i in 0..16 { b[i] = b[i] + x[i] }
+}
+
+@overflow(wrap)
+priv fn quarter(mut x: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
+    x[b] = x[b] ^ (x[a] + x[d]).rotate_left(7)
+    x[c] = x[c] ^ (x[b] + x[a]).rotate_left(9)
+    x[d] = x[d] ^ (x[c] + x[b]).rotate_left(13)
+    x[a] = x[a] ^ (x[d] + x[c]).rotate_left(18)
+}

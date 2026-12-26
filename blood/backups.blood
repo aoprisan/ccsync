@@ -1,0 +1,78 @@
+/// Every backup on this machine, for the terminal interface: the staged snapshot, the cached git
+/// history, the archives, and the copies `restore` leaves beside `~/.claude`.
+namespace ccsync.backups
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Staged, Git, Archive, Restore }
+
+pub fn Kind.label(k: Kind) -> str {
+    match k {
+        .Staged => "staged",
+        .Git => "git",
+        .Archive => "archive",
+        .Restore => "restore-bak",
+    }
+}
+
+/// Commits are history inside the repo cache, not files of their own.
+pub fn Kind.can_delete(k: Kind) -> bool { k != .Git }
+
+@derive(Eq, Show)
+pub struct Backup {
+    pub kind: Kind
+    /// The commit, archive or directory name.
+    pub name: str
+    pub when: str = ""
+    pub detail: str = ""
+    /// Where it is, unless it is a commit.
+    pub path: str = ""
+}
+
+/// Finds them all. A source that is missing or unreadable adds nothing.
+pub fn collect(p: ccsync.paths.Places) -> Vec<Backup> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let out: Vec<Backup> = []
+    match (try ccsync.manifest.read(p.staging())) {
+        .Ok(m) => {
+            let size: u64 = 0
+            for f in m.files { size += f.size }
+            out.push(Backup {
+                kind: .Staged,
+                name: "current staging",
+                when: m.created_at.clone(),
+                detail: "host ${m.source_host} · ${m.files.len()} files · ${ccsync.human_size(size)}",
+                path: p.staging(),
+            })
+        }
+        .Err(_) => {}
+    }
+    for h in ccsync.git.cached_history(p, 50) {
+        out.push(Backup { kind: .Git, name: h.hash.clone(), when: h.date.clone(), detail: h.subject.clone() })
+    }
+    out.append_move(found(p.backups(), .Archive, "", ".age"))
+    let claude = ccsync.config.trim_slash(p.claude)
+    let leaf = ccsync.redact.leaf(claude).clone()
+    out.append_move(found(claude[..claude.len() - leaf.len()].clone(), .Restore, "$leaf.ccsync-backup-", ""))
+    out
+}
+
+/// The archives, or restore backups, in `dir`; their names hold a timestamp, so newest first.
+priv fn found(dir: str, kind: Kind, start: str, end: str) -> Vec<Backup> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<Backup> = []
+    for e in ccsync.disk.list(dir) catch { ccsync.Fault { .. } => return out } {
+        let fits = if kind == .Archive { e.kind is .File } else { e.kind is .Dir }
+        if !fits || !e.name.starts_with(start) || !e.name.ends_with(end) { continue }
+        let path = std.path.join(dir, e.name)
+        let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        let at = std.time.local(st.modified) catch { std.sys.IoError { .. } => std.time.utc(st.modified) }
+        let detail = if kind == .Archive { ccsync.human_size(st.len) } else { "pre-restore copy of ~/.claude" }
+        out.push(Backup { kind, name: e.name.clone(), when: std.time.format_civil(at, "%Y-%m-%d %H:%M:%S"), detail, path })
+    }
+    out.sort_by { a, b => std.text.cmp(b.when, a.when).then(std.text.cmp(b.name, a.name)) }
+    out
+}
+
+/// Deletes one for good; ask first.
+pub fn delete(b: Backup) needs { std.sys.Fs } fails { ccsync.Fault } {
+    if !b.kind.can_delete() || b.path.is_empty() { fail ccsync.fault("${b.kind.label()} backups cannot be deleted here") }
+    ccsync.disk.remove_tree(b.path)?
+}

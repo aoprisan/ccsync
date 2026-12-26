@@ -13,7 +13,7 @@ pub struct Entry {
 
 /// Differences between `~/.claude` now and `other`, by path.
 pub fn against(p: ccsync.paths.Places, c: ccsync.config.Config, other: ccsync.manifest.Manifest) -> Vec<Entry> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { ccsync.Fault } {
-    let local = ccsync.snapshot.build(p, c, p.staging(), ccsync.snapshot.Options { dry_run: true, allow_secrets: c.allow_secrets }) catch {
+    let local = ccsync.snapshot.build(p, c, p.staging(), ccsync.snapshot.Options { dry_run: true, allow_secrets: c.service.allow_secrets }) catch {
         e => {
             if e.kind != .Secret { fail e }
             // Nothing leaves the machine in a diff, and without this a setup snapshotted with
@@ -40,5 +40,40 @@ pub fn compare(local: ccsync.manifest.Manifest, other: ccsync.manifest.Manifest)
     }
     for rel in theirs.keys_view() { out.push(Entry { rel: rel.clone(), state: .SnapshotOnly }) }
     out.sort_by { a, b => std.text.cmp(a.rel, b.rel) }
+    out
+}
+
+/// Differences between two files or two trees, by path under `label`; `.SnapshotOnly` means only
+/// below `other`. Links aren't compared.
+pub fn trees(local: str, other: str, label: str) -> Vec<Entry> needs { std.sys.Fs } fails { ccsync.Fault } {
+    let theirs = hashes(other, label)?
+    let out: Vec<Entry> = []
+    let mine = hashes(local, label)?
+    for rel in mine.keys_view() {
+        match theirs.lookup(rel) {
+            .None => out.push(Entry { rel: rel.clone(), state: .LocalOnly }),
+            .Some(sha) => {
+                if mine.lookup(rel) != .Some(sha) { out.push(Entry { rel: rel.clone(), state: .Changed }) }
+            }
+        }
+    }
+    for rel in theirs.keys_view() {
+        if mine.lookup(rel) is .None { out.push(Entry { rel: rel.clone(), state: .SnapshotOnly }) }
+    }
+    out.sort_by { a, b => std.text.cmp(a.rel, b.rel) }
+    out
+}
+
+priv fn hashes(root: str, label: str) -> Map<str, str> needs { std.sys.Fs } fails { ccsync.Fault } {
+    let out: Map<str, str> = Map.new()
+    if ccsync.disk.is_dir(root) {
+        for n in ccsync.disk.walk(root)? {
+            if n.kind is .File {
+                let _ = out.put("$label/${n.rel}", ccsync.disk.sha256_hex(ccsync.disk.read(std.path.join(root, n.rel))?))
+            }
+        }
+    } else if ccsync.disk.exists(root) {
+        let _ = out.put(label.clone(), ccsync.disk.sha256_hex(ccsync.disk.read(root)?))
+    }
     out
 }
