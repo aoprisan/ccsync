@@ -256,6 +256,16 @@ check("codex state is skipped with a warning", "skipped ccsync-codex/" in out an
 out = run(BLOOD, cody, "backup", "--remote", str(remote), ok=False)
 check("a snapshot that would drop codex state is refused", "[codex]" in out, out)
 
+# 6. Links aren't followed, even when an include entry is one.
+linus = ROOT / "l/linus"
+write(linus / "dots/x/SKILL.md", "x")
+write(linus / "sessions/-a/s.jsonl", "{}\n")
+(linus / ".claude").mkdir()
+for name, target in (("skills", "../dots"), ("projects", "../sessions"), ("commands", "../gone")):
+    os.symlink(target, linus / ".claude" / name)
+outs = [(run(t, linus, "snapshot"), manifest(linus)["files"], roots(manifest(linus))) for t in (RUST, BLOOD)]
+check("linked include entries are skipped alike", outs[0] == outs[1] and not outs[0][1] and "3 symlink(s) skipped" in outs[0][0], outs)
+
 shutil.rmtree(ROOT)
 print(f"{failures} failure(s)")
 sys.exit(1 if failures else 0)
