@@ -2,7 +2,7 @@
 namespace ccsync
 
 /// A home with one of everything, at `<dir>/alice`.
-priv fn seed(dir: str) -> ccsync.paths.Places needs { std.sys.Fs } fails { Fault } {
+fn seed(dir: str) -> ccsync.paths.Places needs { std.sys.Fs } fails { Fault } {
     let p = ccsync.paths.Places.at(std.path.join(dir, "alice"))
     put(p.claude, "settings.json", "{\"model\":\"m\",\"hooks\":{\"Stop\":[{\"command\":\"echo hi\"}]}}")?
     put(p.claude, "skills/a/SKILL.md", "a")?
@@ -15,22 +15,22 @@ priv fn seed(dir: str) -> ccsync.paths.Places needs { std.sys.Fs } fails { Fault
     p
 }
 
-priv fn put(dir: str, rel: str, text: str) needs { std.sys.Fs } fails { Fault } {
+fn put(dir: str, rel: str, text: str) needs { std.sys.Fs } fails { Fault } {
     ccsync.disk.put(std.path.join(dir, rel), std.bytes.of_str(text))?
 }
 
-priv fn text(dir: str, rel: str) -> str needs { std.sys.Fs } fails { Fault } { ccsync.disk.read_text(std.path.join(dir, rel))? }
+fn text(dir: str, rel: str) -> str needs { std.sys.Fs } fails { Fault } { ccsync.disk.read_text(std.path.join(dir, rel))? }
 
-priv fn message(r: std.Result<(), Fault>) -> str {
+fn message(r: std.Result<(), Fault>) -> str {
     match r {
         .Ok(_) => "",
         .Err(e) => e.msg.clone(),
     }
 }
 
-priv fn config() -> ccsync.config.Config fails { Fault } { ccsync.config.parse("", "test")? }
+fn config() -> ccsync.config.Config fails { Fault } { ccsync.config.parse("", "test")? }
 
-priv fn snap(p: ccsync.paths.Places) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { Fault } {
+fn snap(p: ccsync.paths.Places) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { Fault } {
     let _ = ccsync.snapshot.build(p, config()?, p.staging(), ccsync.snapshot.Options {})?
 }
 
@@ -206,12 +206,49 @@ test "replacing a file keeps its mode and its link" {
     }
 }
 
-test "tools this version cannot capture stop the snapshot" {
+test "another tool's state is captured without its login, trust table or secrets" {
     provide { std.sys.Host } {
         let t = std.test.TempDir.new()?
         defer std.test.TempDir.close_quiet(move t)
-        let a = seed(t.path())?
-        let c = ccsync.config.parse("[codex]\nenabled = true", "h")?
-        assert message(try { let _ = ccsync.snapshot.build(a, c, a.staging(), ccsync.snapshot.Options {})? }).contains("[codex]")
+        let p = seed(t.path())?
+        put(p.codex, "config.toml", "model = 'x'\n[projects.\"/x\"]\ntrust_level = 'trusted'\n")?
+        put(p.codex, "auth.json", "{}")?
+        put(p.copilot, "config.json", "{}")?
+        put(p.copilot, "settings.json", "{\"hooks\":{\"a\":[{\"bash\":\"new\"}]}}")?
+        let c = ccsync.config.parse("[codex]\nenabled = true\n[copilot]\nenabled = true", "h")?
+        let _ = ccsync.snapshot.build(p, c, p.staging(), ccsync.snapshot.Options {})?
+        let data = std.path.join(p.staging(), "data")
+        assert text(data, "ccsync-codex/config.toml")? == "model = \"x\"\n"
+        assert !ccsync.disk.exists(std.path.join(data, "ccsync-codex/auth.json"))
+        assert !ccsync.disk.exists(std.path.join(data, "ccsync-copilot/config.json"))
+
+        // The incoming hook needs approval, and nothing is written without it.
+        ccsync.disk.remove_tree(p.copilot)?
+        assert message(try { apply(p, p.staging(), false)? }).contains("non-interactively")
+        assert !ccsync.disk.exists(p.copilot)
+        put(p.codex, "config.toml", "[projects.\"/mine\"]\ntrust_level = 'trusted'\n")?
+        apply(p, p.staging(), true)?
+        assert ccsync.disk.exists(std.path.join(p.copilot, "settings.json"))
+        assert text(p.codex, "config.toml")? == "model = \"x\"\n\n[projects.\"/mine\"]\ntrust_level = \"trusted\"\n"
+        assert text(p.codex, "auth.json")? == "{}"
+    }
+}
+
+test "a credential file of another tool is never captured or restored" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = seed(t.path())?
+        put(p.codex, "auth.json", "mine")?
+        let c = ccsync.config.parse("[codex]\nenabled = true\ninclude = ['auth.json']\nexclude = []", "h")?
+        assert (try ccsync.snapshot.build(p, c, p.staging(), ccsync.snapshot.Options {})).is_err()
+        // A snapshot that has one anyway, correctly listed.
+        snap(p)?
+        put(p.staging(), "data/ccsync-codex/auth.json", "theirs")?
+        let m = ccsync.manifest.read(p.staging())?
+        m.files.push(ccsync.manifest.FileEntry { rel_path: "ccsync-codex/auth.json", sha256: ccsync.disk.sha256_hex(std.bytes.of_str("theirs")), size: 6 })
+        m.write(p.staging())?
+        apply(p, p.staging(), true)?
+        assert text(p.codex, "auth.json")? == "mine"
     }
 }

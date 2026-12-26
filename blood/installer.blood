@@ -1,0 +1,49 @@
+/// `ccsync install`: copies the running program into a bin directory on `PATH`. A copy rather
+/// than a link, so it survives cleaning or moving the source tree.
+namespace ccsync.installer
+
+pub fn run(home: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { ccsync.Fault } {
+    let source = self_path()?
+    let dirs = std.sys.Env.var("PATH") ?? ""
+    let dir = choose(home, dirs)
+    ccsync.disk.make_dir(dir)?
+    let dest = std.path.join(dir, ccsync.redact.leaf(source).clone())
+    if resolved(dest) == source {
+        fail ccsync.fault("$dest is already the installed binary — build a fresh copy and run `ccsync install` from there")
+    }
+    // Copies beside `dest` and renames over it, which also works while the old one is running.
+    ccsync.disk.copy_file(source, dest)?
+    ccsync.say("Installed $source -> $dest")?
+    if !on_path(dirs, dir) {
+        std.sys.Stdio.eprintln("\nwarning: $dir is not on your PATH.\nAdd it to your shell profile, e.g.:\n    export PATH=\"$dir:$$PATH\"")
+    }
+}
+
+/// The real path of this program, not of a link to it.
+pub fn self_path() -> str needs { std.sys.Fs, std.sys.Process } fails { ccsync.Fault } {
+    let me = std.sys.Process.self_path() catch {
+        std.sys.IoError { kind, .. } => fail ccsync.fault("locating the running program: ${kind.message()}")
+    }
+    resolved(me)
+}
+
+/// The first usual bin directory already on `PATH`, so the install works at once.
+pub fn choose(home: str, dirs: str) -> str needs { std.sys.Fs } {
+    for d in [".local/bin", "bin", ".cargo/bin"] {
+        let dir = std.path.join(home, d)
+        if on_path(dirs, dir) { return dir }
+    }
+    std.path.join(home, ".local/bin")
+}
+
+priv fn on_path(dirs: str, dir: str) -> bool needs { std.sys.Fs } {
+    let want = resolved(dir)
+    for d in dirs.split(":") {
+        if !d.is_empty() && resolved(d) == want { return true }
+    }
+    false
+}
+
+priv fn resolved(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => ccsync.config.trim_slash(path) }
+}

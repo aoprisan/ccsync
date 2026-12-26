@@ -124,15 +124,18 @@ pub fn copy_tree(src: str, dst: str) needs { std.sys.Fs } fails { ccsync.Fault }
         match node.kind {
             .Dir => make_dir(to)?,
             .File => copy_file(from, to)?,
-            .Symlink => {
-                try {
-                    std.sys.Fs.symlink(std.sys.Fs.read_link(from)?, to)?
-                } catch {
-                    std.sys.IoError { kind, .. } => fail io_fault("recreating symlink", to, kind)
-                }
-            }
+            .Symlink => copy_link(from, to)?,
             .Other => {}
         }
+    }
+}
+
+pub fn copy_link(from: str, to: str) needs { std.sys.Fs } fails { ccsync.Fault } {
+    make_parent(to)?
+    try {
+        std.sys.Fs.symlink(std.sys.Fs.read_link(from)?, to)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_fault("recreating symlink", to, kind)
     }
 }
 
@@ -174,4 +177,17 @@ pub fn sha256_hex(bytes: [u8]) -> str {
     let out: Vec<u8> = []
     for b in sum { out.push(b) }
     std.text.to_hex(out)
+}
+
+/// An exclusive `flock` on `path`, held until the file is closed. The Rust ccsync takes the same
+/// locks.
+pub fn lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { ccsync.Fault } {
+    make_parent(path)?
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate) catch {
+        std.sys.IoError { kind, .. } => fail io_fault("opening", path, kind)
+    }
+    std.sys.Fs.lock(fd, .Exclusive) catch {
+        std.sys.IoError { kind, .. } => { std.sys.Fs.close_quiet(move fd); fail io_fault("locking", path, kind) }
+    }
+    fd
 }

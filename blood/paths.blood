@@ -12,6 +12,10 @@ pub struct Places {
     pub claude_json: str
     /// ccsync's own directory: `<config>/ccsync`.
     pub own: str
+    /// `$CODEX_HOME`, else `~/.codex`.
+    pub codex: str
+    /// `$COPILOT_HOME`, else `~/.copilot`.
+    pub copilot: str
 }
 
 pub fn Places.at(home: str) -> Places {
@@ -20,6 +24,8 @@ pub fn Places.at(home: str) -> Places {
         claude: std.path.join(home, ".claude"),
         claude_json: std.path.join(home, ".claude.json"),
         own: std.path.join(home, ".config/ccsync"),
+        codex: std.path.join(home, ".codex"),
+        copilot: std.path.join(home, ".copilot"),
     }
 }
 
@@ -38,7 +44,17 @@ pub fn Places.from_env() -> Places needs { std.sys.Env } fails { ccsync.Fault } 
         // The XDG spec has relative values ignored.
         p.own = std.path.join(dir, "ccsync")
     }
+    if std.sys.Env.var_non_empty("CODEX_HOME") is .Some(dir) { p.codex = dir }
+    if std.sys.Env.var_non_empty("COPILOT_HOME") is .Some(dir) { p.copilot = dir }
     p
+}
+
+/// The local home of another coding agent.
+pub fn Places.tool(p: Places, t: ccsync.tools.Tool) -> str {
+    match t {
+        .Codex => p.codex.clone(),
+        .Copilot => p.copilot.clone(),
+    }
 }
 
 pub fn Places.config(p: Places) -> str { std.path.join(p.own, "config.toml") }
@@ -47,7 +63,25 @@ pub fn Places.staging(p: Places) -> str { std.path.join(p.own, "staging") }
 
 pub fn Places.repo(p: Places) -> str { std.path.join(p.own, "repo") }
 
+/// The background service stages here, so a scheduled backup never replaces a snapshot that was
+/// pulled for a restore.
+pub fn Places.daemon_staging(p: Places) -> str { std.path.join(p.own, "daemon-staging") }
+
 pub fn Places.profiles(p: Places) -> str { std.path.join(p.own, "profiles") }
+
+/// Checkouts of the shared layers.
+pub fn Places.layers(p: Places) -> str { std.path.join(p.own, "layers") }
+
+/// Where the TUI and the background service write archives.
+pub fn Places.backups(p: Places) -> str { std.path.join(p.own, "backups") }
+
+/// Environment the installed service reads, for secrets the service manager doesn't pass on.
+/// The user writes it; ccsync never does.
+pub fn Places.service_env(p: Places) -> str { std.path.join(p.own, "service.env") }
+
+pub fn Places.pidfile(p: Places) -> str { std.path.join(p.own, "daemon.pid") }
+
+pub fn Places.logfile(p: Places) -> str { std.path.join(p.own, "daemon.log") }
 
 /// Marks staging as holding a snapshot that was pulled or imported, not taken here. `push`
 /// refuses one; the next snapshot clears it.

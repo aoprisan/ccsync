@@ -1,0 +1,441 @@
+/// Named profiles over the shared `~/.claude`. A profile owns some top-level components and the
+/// user-scope MCP servers; sessions, memory and the rest are shared, and no switch touches them.
+///
+/// Owned components are swapped whole, never merged: merging would leave the previous profile's
+/// settings and skills behind. The outgoing profile is captured back into its store first, so
+/// nothing edited while it was active is lost.
+///
+///     <config>/ccsync/profiles/active.json            the active profile (this machine only)
+///     <config>/ccsync/profiles/trusted.json           commands approved here (this machine only)
+///     <config>/ccsync/profiles/work/profile.toml      description, optional component list
+///     <config>/ccsync/profiles/work/data/
+///     <config>/ccsync/profiles/work/mcp-servers.json
+///
+/// The store travels inside snapshots, so what a sync put there is untrusted. New hooks always
+/// need approval; the rest of what a profile runs (`env`, the status line, MCP servers, ...)
+/// differs between profiles by design, and needs it only if this machine has neither captured nor
+/// approved it for that profile before.
+namespace ccsync.profile
+
+/// The active profile, and the journal `profile rollback` works from.
+@derive(Eq, Show, std.Json)
+pub struct Active {
+    pub name: str
+    pub previous: Option<str>
+    pub switched_at: str
+    pub backup_dir: Option<str>
+}
+
+/// `profile.toml`.
+pub struct Meta {
+    pub description: str = ""
+    /// Owned components, when they aren't the config's.
+    pub components: Option<Vec<str>> = .None
+}
+
+pub struct Switched {
+    pub from: Option<str>
+    /// Files captured back into the outgoing profile.
+    pub captured: u64
+    pub applied: u64
+    pub mcp_servers: u64 = 0
+    pub backup: Option<str> = .None
+}
+
+priv fn dir_of(p: ccsync.paths.Places, name: str) -> str { std.path.join(p.profiles(), name) }
+
+/// What the profile holds, laid out like a snapshot's `data/`.
+pub fn data_of(p: ccsync.paths.Places, name: str) -> str { std.path.join(dir_of(p, name), "data") }
+
+priv fn mcp_of(p: ccsync.paths.Places, name: str) -> str { std.path.join(dir_of(p, name), ccsync.mcp.FILE) }
+
+/// A name becomes a directory and arrives in snapshots, so it must not leave the store or collide
+/// with the machine-local files.
+pub fn is_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with(".") || ccsync.snapshot.is_machine_local(name) { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.') { return false }
+    }
+    true
+}
+
+priv fn require_name(name: str) fails { ccsync.Fault } {
+    if !is_name(name) { fail ccsync.fault("invalid profile name \"$name\": use letters, digits, '-', '_'") }
+}
+
+pub fn exists(p: ccsync.paths.Places, name: str) -> bool needs { std.sys.Fs } {
+    is_name(name) && ccsync.disk.is_dir(dir_of(p, name))
+}
+
+priv fn require(p: ccsync.paths.Places, name: str) needs { std.sys.Fs } fails { ccsync.Fault } {
+    require_name(name)?
+    if !exists(p, name) { fail ccsync.fault("profile \"$name\" does not exist") }
+}
+
+pub fn names(p: ccsync.paths.Places) -> Vec<str> needs { std.sys.Fs } fails { ccsync.Fault } {
+    let out: Vec<str> = []
+    if !ccsync.disk.is_dir(p.profiles()) { return out }
+    for e in ccsync.disk.list(p.profiles())? {
+        if e.kind is .Dir && is_name(e.name) { out.push(e.name.clone()) }
+    }
+    out.sort()
+    out
+}
+
+pub fn active(p: ccsync.paths.Places) -> Option<Active> needs { std.sys.Fs } fails { ccsync.Fault } {
+    let path = std.path.join(p.profiles(), "active.json")
+    if !ccsync.disk.exists(path) { return .None }
+    let text = ccsync.disk.read_text(path)?
+    let a = std.json.decode<Active>(text) catch {
+        std.json.Bad { .. } => fail ccsync.fault("parsing $path")
+    }
+    .Some(a)
+}
+
+priv fn set_active(p: ccsync.paths.Places, a: Option<Active>) needs { std.sys.Fs } fails { ccsync.Fault } {
+    let path = std.path.join(p.profiles(), "active.json")
+    match a {
+        .Some(now) => {
+            let text = std.json.format_pretty(std.json.encode(now)) catch { e => fail ccsync.fault("encoding $path: ${e.format()}") }
+            ccsync.disk.replace(path, std.bytes.of_str(text.trim()))?
+        }
+        .None => remove(path)?,
+    }
+}
+
+pub fn meta(p: ccsync.paths.Places, name: str) -> Meta needs { std.sys.Fs } fails { ccsync.Fault } {
+    let path = std.path.join(dir_of(p, name), "profile.toml")
+    let out = Meta {}
+    if !ccsync.disk.exists(path) { return out }
+    let doc = ccsync.tomldoc.parse(ccsync.disk.read_text(path)?, path)?
+    if doc.get("description") is .Some(d) {
+        if d.tag != .Str { fail ccsync.fault("parsing $path: `description` must be a string") }
+        out.description = d.text.clone()
+    }
+    if doc.get("components") is .Some(list) {
+        let comps: Vec<str> = []
+        if list.tag != .List { fail ccsync.fault("parsing $path: `components` must be a list of strings") }
+        for c in list.items {
+            if c.tag != .Str { fail ccsync.fault("parsing $path: `components` must be a list of strings") }
+            comps.push(ccsync.config.trim_slash(c.text))
+        }
+        // This file arrives in snapshots: it must not reach outside what a profile may own.
+        check_components(comps) catch { e => fail ccsync.fault("invalid $path: ${e.msg}") }
+        out.components = .Some(comps)
+    }
+    out
+}
+
+/// Owned components are removed and replaced whole, so each must be one plain name in
+/// `~/.claude`, and none may be shared state or a credential file.
+pub fn check_components(comps: Vec<str>) fails { ccsync.Fault } {
+    for c in comps {
+        if !ccsync.disk.is_plain(c) || c.contains("/") {
+            fail ccsync.fault("invalid profile component \"$c\": must be a single top-level name")
+        }
+        for shared in ["projects", "todos", ccsync.snapshot.PROFILES] {
+            if std.text.eq_ignore_ascii_case(c, shared) {
+                fail ccsync.fault("invalid profile component \"$c\": shared base state cannot be owned by a profile")
+            }
+        }
+        if ccsync.redact.is_credential(c) {
+            fail ccsync.fault("invalid profile component \"$c\": credential files cannot be owned by a profile")
+        }
+    }
+}
+
+/// What the profile owns: its own list, else the config's.
+pub fn components(p: ccsync.paths.Places, c: ccsync.config.Config, name: str) -> Vec<str> needs { std.sys.Fs } fails { ccsync.Fault } {
+    if meta(p, name)?.components is .Some(own) { return own }
+    let comps: Vec<str> = []
+    for x in c.profile_components { comps.push(ccsync.config.trim_slash(x)) }
+    check_components(comps) catch { e => fail ccsync.fault("profile \"$name\": ${e.msg}") }
+    comps
+}
+
+/// `trusted.json`: what each profile runs that this machine captured or approved. Unreadable
+/// counts as empty, which only asks more.
+priv fn trusted(p: ccsync.paths.Places) -> ccsync.json.Json needs { std.sys.Fs } {
+    ccsync.mcp.read_root(std.path.join(p.profiles(), "trusted.json")) catch { ccsync.Fault { .. } => ccsync.json.object() }
+}
+
+priv fn set_trusted(p: ccsync.paths.Places, name: str, entries: Vec<str>) needs { std.sys.Fs } fails { ccsync.Fault } {
+    let all = trusted(p)
+    let list: Vec<ccsync.json.Json> = []
+    for e in entries { list.push(ccsync.json.string(e)) }
+    all.set(name, ccsync.json.list(move list))
+    ccsync.disk.replace(std.path.join(p.profiles(), "trusted.json"), std.bytes.of_str(all.pretty()))?
+}
+
+/// Everything a settings.json and an MCP document make Claude Code run, sorted.
+priv fn runs(settings: str, servers: Option<ccsync.json.Json>) -> Vec<str> needs { std.sys.Fs } fails { ccsync.Fault } {
+    let all: Set<str> = Set.new()
+    if ccsync.disk.exists(settings) {
+        match (try ccsync.json.parse(ccsync.disk.read_text(settings)?, settings)) {
+            .Ok(doc) => { all = ccsync.restore.commands_in(doc) }
+            // Vouched for like any command, so a broken file from a sync still needs approval.
+            .Err(_) => { let _ = all.insert("settings.json: could not be parsed, so what it runs is unknown") }
+        }
+    }
+    let out: Vec<str> = []
+    for x in all.items_view() { out.push(x.clone()) }
+    if servers is .Some(doc) {
+        for x in ccsync.mcp.commands(doc).items_view() { out.push(x.clone()) }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+priv fn stored_servers(p: ccsync.paths.Places, name: str) -> Option<ccsync.json.Json> needs { std.sys.Fs } fails { ccsync.Fault } {
+    let path = mcp_of(p, name)
+    if !ccsync.disk.exists(path) { return .None }
+    .Some(ccsync.json.parse(ccsync.disk.read_text(path)?, path)?)
+}
+
+priv fn store_runs(p: ccsync.paths.Places, c: ccsync.config.Config, name: str) -> Vec<str> needs { std.sys.Fs } fails { ccsync.Fault } {
+    let servers: Option<ccsync.json.Json> = if c.profile_mcp { stored_servers(p, name)? } else { .None }
+    runs(std.path.join(data_of(p, name), "settings.json"), servers)?
+}
+
+/// Hook commands only, which a switch asks about even when they were approved before.
+priv fn hooks_of(settings: str) -> Set<str> needs { std.sys.Fs } {
+    ccsync.restore.hooks_in(ccsync.mcp.read_root(settings) catch { ccsync.Fault { .. } => ccsync.json.object() })
+}
+
+/// What switching to `name` would newly run without this machine having vouched for it.
+pub fn unvetted(p: ccsync.paths.Places, c: ccsync.config.Config, name: str) -> Vec<str> needs { std.sys.Fs } fails { ccsync.Fault } {
+    let live_settings = std.path.join(p.claude, "settings.json")
+    let live_hooks = hooks_of(live_settings)
+    let out: Vec<str> = []
+    for x in hooks_of(std.path.join(data_of(p, name), "settings.json")).items_view() {
+        if !live_hooks.contains(x) { out.push(x.clone()) }
+    }
+    let servers: Option<ccsync.json.Json> = if c.profile_mcp { ccsync.mcp.extract_file(p.claude_json)? } else { .None }
+    let live = runs(live_settings, servers)?
+    let vouched: Vec<str> = []
+    if trusted(p).get(name) is .Some(list) {
+        for x in list.items { vouched.push(x.text.clone()) }
+    }
+    for x in store_runs(p, c, name)? {
+        if !live.contains(x) && !vouched.contains(x) { out.push(x.clone()) }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+pub fn create(p: ccsync.paths.Places, c: ccsync.config.Config, name: str, description: str, from_current: bool) -> u64 needs { std.sys.Fs } fails { ccsync.Fault } {
+    require_name(name)?
+    let dir = dir_of(p, name)
+    if ccsync.disk.kind_at(dir) is .Some(_) { fail ccsync.fault("profile \"$name\" already exists at $dir") }
+    ccsync.disk.make_dir(data_of(p, name))?
+    let doc = ccsync.json.object()
+    doc.set("description", ccsync.json.string(description))
+    ccsync.disk.put(std.path.join(dir, "profile.toml"), std.bytes.of_str(ccsync.tomldoc.pretty(doc)))?
+    if from_current { capture(p, c, name)? } else { 0 }
+}
+
+/// Replaces what the store holds with the live state of every owned component.
+pub fn capture(p: ccsync.paths.Places, c: ccsync.config.Config, name: str) -> u64 needs { std.sys.Fs } fails { ccsync.Fault } {
+    let n: u64 = 0
+    for comp in components(p, c, name)? {
+        n += swap(std.path.join(p.claude, comp), std.path.join(data_of(p, name), comp))?
+    }
+    if c.profile_mcp {
+        remove(mcp_of(p, name))?
+        if ccsync.mcp.extract_file(p.claude_json)? is .Some(doc) && doc.get("mcpServers") is .Some(servers) {
+            let mine = ccsync.json.object()
+            mine.set("mcpServers", servers.to_owned())
+            ccsync.disk.put(mcp_of(p, name), std.bytes.of_str(mine.pretty()))?
+        }
+    }
+    // The store now is this machine's own state, so vouch for exactly that.
+    set_trusted(p, name, store_runs(p, c, name)?)?
+    n
+}
+
+/// Makes `name` the live profile. A failure while applying puts the previous state back.
+pub fn switch(p: ccsync.paths.Places, c: ccsync.config.Config, name: str, yes: bool) -> Switched needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ccsync.Fault } {
+    require_name(name)?
+    if !exists(p, name) {
+        fail ccsync.fault("profile \"$name\" does not exist (have: ${std.text.join(names(p)?, ", ")}); `ccsync profile create $name`")
+    }
+    let before = active(p)?
+    let out = Switched { from: .None, captured: 0, applied: 0 }
+    if before is .Some(prev) {
+        out.from = .Some(prev.name.clone())
+        if exists(p, prev.name) { out.captured = capture(p, c, prev.name)? }
+        if prev.name == name { return out }
+    }
+    if c.confirm_hooks && !yes {
+        let commands = unvetted(p, c, name)?
+        if commands.len() > 0 { ccsync.restore.confirm(commands)? }
+    }
+    let approved = store_runs(p, c, name)?
+    let comps = components(p, c, name)?
+    out.backup = backup(p, c, comps)?
+    // Journalled before anything changes, so even a killed switch can be rolled back.
+    set_active(p, .Some(Active {
+        name: name.clone(),
+        previous: out.from.clone(),
+        switched_at: std.time.format_rfc3339(std.sys.Clock.wall()),
+        backup_dir: out.backup.clone(),
+    }))?
+    install(p, c, name, comps, mut out) catch {
+        e => {
+            let undone = (try put_back(p, c, out.backup, comps))
+            set_active(p, before)?
+            match undone {
+                .Ok(_) => fail ccsync.fault("switching to \"$name\" failed; previous state restored from backup: ${e.msg}"),
+                .Err(again) => fail ccsync.fault("switching to \"$name\" failed AND restoring the backup also failed (${again.msg}); recover manually from ${out.backup ?? "<no backup>"}: ${e.msg}"),
+            }
+        }
+    }
+    set_trusted(p, name, approved)?
+    out
+}
+
+priv fn install(p: ccsync.paths.Places, c: ccsync.config.Config, name: str, comps: Vec<str>, mut out: Switched) needs { std.sys.Fs } fails { ccsync.Fault } {
+    for comp in comps { out.applied += swap(std.path.join(data_of(p, name), comp), std.path.join(p.claude, comp))? }
+    if c.profile_mcp { out.mcp_servers = ccsync.mcp.replace_user_scope(p.claude_json, stored_servers(p, name)?)? }
+}
+
+/// Undoes the last switch, and says what it did.
+pub fn rollback(p: ccsync.paths.Places, c: ccsync.config.Config, yes: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ccsync.Fault } {
+    let .Some(now) = active(p)? else { fail ccsync.fault("no active profile to roll back from") }
+    if now.previous is .Some(prev) {
+        // Gated like any switch: a sync may have replaced that profile's store since.
+        let _ = switch(p, c, prev, yes)?
+        return "switched back to \"$prev\""
+    }
+    if exists(p, now.name) { let _ = capture(p, c, now.name)? }
+    put_back(p, c, now.backup_dir, components(p, c, now.name)?)?
+    set_active(p, .None)?
+    if now.backup_dir is .Some(dir) { "restored pre-switch state from $dir" } else { "restored pre-switch state" }
+}
+
+pub fn delete(p: ccsync.paths.Places, name: str) needs { std.sys.Fs } fails { ccsync.Fault } {
+    require_name(name)?
+    if active(p)? is .Some(now) && now.name == name {
+        fail ccsync.fault("profile \"$name\" is active; switch away before deleting it")
+    }
+    require(p, name)?
+    ccsync.disk.remove_tree(dir_of(p, name))?
+    // A later profile of that name must not inherit the approvals.
+    let all = trusted(p)
+    if all.remove(name) {
+        ccsync.disk.replace(std.path.join(p.profiles(), "trusted.json"), std.bytes.of_str(all.pretty()))?
+    }
+}
+
+/// How the live state differs from the store; `.SnapshotOnly` means only in the store.
+pub fn diff(p: ccsync.paths.Places, c: ccsync.config.Config, name: str) -> Vec<ccsync.diff.Entry> needs { std.sys.Fs } fails { ccsync.Fault } {
+    require(p, name)?
+    let out: Vec<ccsync.diff.Entry> = []
+    for comp in components(p, c, name)? {
+        out.append_move(ccsync.diff.trees(std.path.join(p.claude, comp), std.path.join(data_of(p, name), comp), comp)?)
+    }
+    out
+}
+
+pub fn stored_mcp_count(p: ccsync.paths.Places, name: str) -> u64 needs { std.sys.Fs } {
+    match (try stored_servers(p, name)) {
+        .Ok(.Some(doc)) => ccsync.mcp.count(doc),
+        _ => 0,
+    }
+}
+
+/// Copies the live components, and `~/.claude.json`, to a new directory beside `~/.claude`.
+priv fn backup(p: ccsync.paths.Places, c: ccsync.config.Config, comps: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { ccsync.Fault } {
+    let stamp = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%Y%m%d-%H%M%S")
+    let base = "${ccsync.config.trim_slash(p.claude)}.ccsync-profile-backup-$stamp"
+    let dir = base.clone()
+    let n: u64 = 1
+    // Creating it is what claims it: two switches in one second must not share a backup.
+    while !claim(dir)? {
+        dir = "$base-$n"
+        n += 1
+    }
+    let any = false
+    for comp in comps {
+        let from = std.path.join(p.claude, comp)
+        if ccsync.disk.kind_at(from) is .Some(_) {
+            let _ = swap(from, std.path.join(dir, comp))?
+            any = true
+        }
+    }
+    if c.profile_mcp && ccsync.disk.exists(p.claude_json) {
+        ccsync.disk.copy_file(p.claude_json, std.path.join(dir, "claude.json.bak"))?
+        any = true
+    }
+    if any { return .Some(dir) }
+    ccsync.disk.remove_tree(dir)?
+    .None
+}
+
+/// Creates `dir`, or says it was there already.
+priv fn claim(dir: str) -> bool needs { std.sys.Fs } fails { ccsync.Fault } {
+    ccsync.disk.make_parent(dir)?
+    std.sys.Fs.create_dir_mode(dir, 448) catch {
+        std.sys.IoError { kind: .Exists, .. } => return false
+        std.sys.IoError { kind, .. } => fail ccsync.disk.io_fault("creating", dir, kind)
+    }
+    true
+}
+
+/// Puts back what [[backup]] saved. Of `~/.claude.json` only the servers: its tokens may have been
+/// refreshed since.
+priv fn put_back(p: ccsync.paths.Places, c: ccsync.config.Config, saved: Option<str>, comps: Vec<str>) needs { std.sys.Fs } fails { ccsync.Fault } {
+    for comp in comps {
+        let live = std.path.join(p.claude, comp)
+        match saved {
+            .Some(dir) => { let _ = swap(std.path.join(dir, comp), live)? }
+            .None => remove(live)?,
+        }
+    }
+    if !c.profile_mcp { return }
+    let old: Option<ccsync.json.Json> = .None
+    if saved is .Some(dir) {
+        let path = std.path.join(dir, "claude.json.bak")
+        if ccsync.disk.exists(path) { old = .Some(ccsync.json.parse(ccsync.disk.read_text(path)?, path)?) }
+    }
+    if ccsync.disk.exists(p.claude_json) || old is .Some(_) {
+        let _ = ccsync.mcp.replace_user_scope(p.claude_json, old)?
+    }
+}
+
+/// Makes `to` a copy of `from`, or removes it when there is no `from`, and counts the files and
+/// links copied. Links stay links. Refuses credential files: a profile store can sync.
+pub fn swap(from: str, to: str) -> u64 needs { std.sys.Fs } fails { ccsync.Fault } {
+    let n: u64 = 0
+    let kind = ccsync.disk.kind_at(from)
+    if kind is .Some(.Dir) {
+        for node in ccsync.disk.walk(from)? {
+            check_credential(std.path.join(from, node.rel), node.kind)?
+            if node.kind is .File || node.kind is .Symlink { n += 1 }
+        }
+    } else if kind is .Some(k) {
+        check_credential(from, k)?
+    }
+    remove(to)?
+    match kind {
+        .Some(.Dir) => ccsync.disk.copy_tree(from, to)?,
+        .Some(.File) => { ccsync.disk.copy_file(from, to)?; n = 1 }
+        .Some(.Symlink) => { ccsync.disk.copy_link(from, to)?; n = 1 }
+        _ => {}
+    }
+    n
+}
+
+priv fn check_credential(path: str, kind: std.sys.FileKind) fails { ccsync.Fault } {
+    if !(kind is .Dir) && ccsync.redact.is_credential(ccsync.redact.leaf(path)) {
+        fail ccsync.fault("refusing to copy credential file into a profile: $path")
+    }
+}
+
+/// Removes a file, a tree or a link; never what a link points to.
+priv fn remove(path: str) needs { std.sys.Fs } fails { ccsync.Fault } {
+    if ccsync.disk.kind_at(path) is .Some(_) { ccsync.disk.remove_tree(path)? }
+}

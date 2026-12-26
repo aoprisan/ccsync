@@ -1,0 +1,296 @@
+/// Background backups. `ccsync daemon` snapshots and publishes on an interval, in the foreground;
+/// `ccsync service install` has the platform's service manager run it (a systemd user unit, or a
+/// launchd agent), and `ccsync service start` runs it detached without one.
+namespace ccsync.service
+
+/// One snapshot and publish; says what it did.
+pub fn run_once(p: ccsync.paths.Places, c: ccsync.config.Config) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { ccsync.Fault } {
+    // Not the interactive staging directory: a tick there could replace a snapshot that was just
+    // pulled for a restore.
+    let staging = p.daemon_staging()
+    let m = ccsync.snapshot.build(p, c, staging, ccsync.snapshot.Options { allow_secrets: c.service.allow_secrets })?
+    let n = m.files.len()
+    if c.service.archive {
+        let out = std.path.join(archive_dir(p, c), archive_name(now()))
+        ccsync.archive.create(staging, out, ccsync.archive.passphrase()?)?
+        return "wrote $n files to $out"
+    }
+    let url = c.remote.clone() ?? { fail ccsync.no_remote() }
+    ccsync.git.push(p, url, staging, c.machine)?
+    "pushed $n files to $url"
+}
+
+/// Local time, or UTC on a machine that can't tell its zone.
+pub fn now() -> std.time.DateTime needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    std.time.local(t) catch { std.sys.IoError { .. } => std.time.utc(t) }
+}
+
+pub fn archive_dir(p: ccsync.paths.Places, c: ccsync.config.Config) -> str { c.service.backup_dir.clone() ?? p.backups() }
+
+/// Named like every other archive, so the TUI lists them.
+pub fn archive_name(at: std.time.DateTime) -> str {
+    "claude-backup-${std.time.format_civil(at, "%Y%m%d-%H%M%S")}.tar.gz.age"
+}
+
+/// Runs until it is killed. A failed tick is logged and the next one tries again: being offline
+/// for an hour must not end the backups.
+pub fn run(p: ccsync.paths.Places, c: ccsync.config.Config) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { ccsync.Fault } {
+    if !c.service.enabled {
+        log("service.enabled is false in config.toml; nothing to do")?
+        return log("set `enabled = true` under [service] to start automatic backups")?
+    }
+    let minutes = std.num.clamp(c.service.interval_minutes, 1, 5_256_000)
+    log("daemon starting: every ${minutes}m, destination = ${if c.service.archive { "archive" } else { "git" }}")?
+    while true {
+        match (try run_once(p, c)) {
+            .Ok(done) => log("ok: $done")?,
+            .Err(e) => log("error: ${e.msg}")?,
+        }
+        std.sys.Clock.sleep(std.time.seconds(60 * minutes.to_i64()))
+    }
+}
+
+priv fn log(msg: str) needs { std.sys.Clock, std.sys.Stdio } fails { ccsync.Fault } {
+    ccsync.say("[ccsync ${std.time.format_civil(now(), "%Y-%m-%dT%H:%M:%S")}] $msg")?
+}
+
+// ---- The platform's service manager
+
+/// The systemd user unit. The `-` lets `service.env` be missing; it is where the passphrase goes,
+/// since a user unit inherits nothing from a shell.
+pub fn unit(exe: str, env_file: str) -> str fails { ccsync.Fault } {
+    printable(exe)?
+    printable(env_file)?
+    "[Unit]\nDescription=ccsync background backup of ~/.claude\nWants=network-online.target\nAfter=network-online.target\n\n[Service]\nType=simple\nEnvironmentFile=-${env_file.replace("%", "%%")}\nExecStart=${quote(exe)} daemon\nRestart=on-failure\nRestartSec=30\n\n[Install]\nWantedBy=default.target\n"
+}
+
+/// One `ExecStart=` word, taken literally: systemd splits on spaces, and expands escapes, `%`
+/// and `$`.
+priv fn quote(s: str) -> str {
+    "\"${s.replace("\\", "\\\\").replace("\"", "\\\"").replace("%", "%%").replace("$$", "$$$$")}\""
+}
+
+/// Refuses what a service file can't spell: a newline would start a directive of its own.
+priv fn printable(path: str) fails { ccsync.Fault } {
+    for c in path.chars() {
+        if c < 32 || (c >= 127 && c < 160) {
+            fail ccsync.fault("\"${ccsync.restore.visible(path)}\" contains a control character; it cannot be written into a service file")
+        }
+    }
+}
+
+/// The launchd agent. launchd has no environment file, so a shell reads it first. The paths are
+/// arguments of the script and never part of its text, so no path can break out of its quoting.
+pub fn plist(exe: str, env_file: str, home: str) -> str fails { ccsync.Fault } {
+    let log = std.path.join(home, "Library/Logs/ccsync.log")
+    let args = ""
+    for a in ["/bin/sh", "-c", r#"if [ -f "$1" ]; then set -a; . "$1"; set +a; fi; exec "$2" daemon"#, "ccsync-launchd", env_file.clone(), exe.clone()] {
+        printable(a)?
+        args.push("\t\t<string>${escape(a)}</string>\n")
+    }
+    printable(log)?
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n"
+    out.push("\t<key>Label</key>\n\t<string>com.ccsync.daemon</string>\n")
+    out.push("\t<key>ProgramArguments</key>\n\t<array>\n$args\t</array>\n")
+    out.push("\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>KeepAlive</key>\n\t<true/>\n")
+    out.push("\t<key>ThrottleInterval</key>\n\t<integer>60</integer>\n")
+    out.push("\t<key>StandardOutPath</key>\n\t<string>${escape(log)}</string>\n")
+    out.push("\t<key>StandardErrorPath</key>\n\t<string>${escape(log)}</string>\n</dict>\n</plist>\n")
+    out
+}
+
+priv fn escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&apos;")
+}
+
+priv fn on_mac() -> bool { std.os.target() is .MacOs }
+
+priv fn unit_path(p: ccsync.paths.Places) -> str {
+    if on_mac() { return std.path.join(p.home, "Library/LaunchAgents/com.ccsync.daemon.plist") }
+    // The unit sits beside ccsync's own directory: `<config>/systemd/user/`.
+    std.path.join(p.own[..p.own.len() - ccsync.redact.leaf(p.own).len()].clone(), "systemd/user/ccsync.service")
+}
+
+/// Runs a service manager command, returning what it printed.
+priv fn tool(program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { ccsync.Fault } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    let shown = "$program ${std.text.join(args, " ")}"
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail ccsync.fault("running `$shown`") }
+    if !(out.status is .Code { code: 0 }) { fail ccsync.fault("$shown: ${out.stderr.trim()}") }
+    out.stdout
+}
+
+/// [[tool]], where not working is fine: there may be nothing to unload, or no manager at all.
+/// Whether it did.
+priv fn tool_if_any(program: str, args: Vec<str>) -> bool needs { std.sys.Process } { (try tool(program, args)).is_ok() }
+
+pub fn install(p: ccsync.paths.Places, c: ccsync.config.Config) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ccsync.Fault } {
+    let exe = ccsync.installer.self_path()?
+    let path = unit_path(p)
+    if on_mac() {
+        ccsync.disk.replace(path, std.bytes.of_str(plist(exe, p.service_env(), p.home)?))?
+        ccsync.say("wrote launchd agent to $path")?
+        // Unload an earlier one first, or launchd keeps running that.
+        let _ = tool_if_any("launchctl", ["unload", path.clone()])
+        match (try tool("launchctl", ["load", "-w", path.clone()])) {
+            .Ok(_) => ccsync.say("loaded com.ccsync.daemon")?,
+            .Err(e) => ccsync.say("could not load the agent automatically (${e.msg})\nload it manually with: launchctl load -w $path")?,
+        }
+    } else {
+        ccsync.disk.replace(path, std.bytes.of_str(unit(exe, p.service_env())?))?
+        ccsync.say("wrote systemd unit to $path")?
+        let _ = tool_if_any("systemctl", ["--user", "daemon-reload"])
+        match (try tool("systemctl", ["--user", "enable", "--now", "ccsync.service"])) {
+            .Ok(_) => ccsync.say("enabled and started ccsync.service")?,
+            .Err(e) => ccsync.say("could not enable the service automatically (${e.msg})\nenable it manually with: systemctl --user enable --now ccsync.service\n(headless? you may need: loginctl enable-linger $$USER)")?,
+        }
+    }
+    let env = p.service_env()
+    if c.service.archive {
+        ccsync.say("note: archive backups need CCSYNC_PASSPHRASE, which the service does NOT\n      inherit from your shell. The installed unit sources $env\n      — create it with:\n        printf 'CCSYNC_PASSPHRASE=your-passphrase\\n' > $env && chmod 600 $env")?
+    } else {
+        ccsync.say("note: git push relies on your SSH keys / credential helper, which a background\n      service may not have. Prefer an HTTPS remote with a stored credential, or ensure\n      the agent can reach your key.")?
+    }
+}
+
+pub fn uninstall(p: ccsync.paths.Places) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ccsync.Fault } {
+    let path = unit_path(p)
+    if on_mac() {
+        let _ = tool_if_any("launchctl", ["unload", path.clone()])
+    } else {
+        let _ = tool_if_any("systemctl", ["--user", "disable", "--now", "ccsync.service"])
+    }
+    if ccsync.disk.kind_at(path) is .Some(_) {
+        ccsync.disk.remove_tree(path)?
+        ccsync.say("removed $path")?
+    } else {
+        ccsync.say("no ${if on_mac() { "launchd agent" } else { "systemd unit" }} found at $path")?
+    }
+    if !on_mac() { let _ = tool_if_any("systemctl", ["--user", "daemon-reload"]) }
+}
+
+// ---- Detached, without a service manager
+
+/// The process id in the pidfile, if it holds one.
+priv fn recorded(p: ccsync.paths.Places) -> Option<u64> needs { std.sys.Fs } {
+    let text = ccsync.disk.read_text(p.pidfile()) catch { ccsync.Fault { .. } => return .None }
+    let pid = std.num.parse_u64(text.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    // 0 and anything beyond a pid would name a process group.
+    if pid == 0 || pid > 2_147_483_647 { return .None }
+    .Some(pid)
+}
+
+priv fn is_running(pid: u64) -> bool needs { std.sys.Process } {
+    match (try std.sys.Process.kill(pid, 0)) {
+        .Ok(_) => true,
+        // It exists, and belongs to somebody else.
+        .Err(e) => e.code == std.os.EPERM,
+    }
+}
+
+/// Whether the process really is ccsync. Ids are reused, so an old pidfile can name anything, and
+/// `stop` must never signal that.
+priv fn is_ccsync(pid: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if (try ccsync.disk.read("/proc/$pid/cmdline")) is .Ok(line) {
+        return std.text.from_utf8_lossy(line).split("\0")[0].contains("ccsync")
+    }
+    let name = tool("ps", ["-p", "$pid", "-o", "comm="]) catch { ccsync.Fault { .. } => return false }
+    name.contains("ccsync")
+}
+
+/// Takes the pidfile for this process, or says which daemon has it. Creating the file is the
+/// claim; the lock keeps one start from clearing another's new claim as stale.
+pub fn claim(p: ccsync.paths.Places) -> Option<u64> needs { std.sys.Fs, std.sys.Process } fails { ccsync.Fault } {
+    let path = p.pidfile()
+    let held = ccsync.disk.lock("$path.lock")?
+    defer std.sys.Fs.close_quiet(move held)
+    for _ in 0..2 {
+        let new = try {
+            let fd = std.sys.Fs.open(path, .CreateNew)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, std.bytes.of_str("${std.sys.Process.pid()}"))?
+            true
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => false
+            std.sys.IoError { kind, .. } => fail ccsync.disk.io_fault("creating", path, kind)
+        }
+        if new { return .None }
+        if recorded(p) is .Some(pid) && is_running(pid) && is_ccsync(pid) { return .Some(pid) }
+        ccsync.disk.remove_tree(path)?
+    }
+    fail ccsync.fault("could not claim $path (another `service start` racing?)")
+}
+
+/// Runs the daemon in a session of its own, so it outlives this terminal.
+pub fn start(p: ccsync.paths.Places, c: ccsync.config.Config) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ccsync.Fault } {
+    if !c.service.enabled {
+        return ccsync.say("service.enabled is false in config.toml; not starting\nset `enabled = true` under [service] first")?
+    }
+    if claim(p)? is .Some(pid) {
+        return ccsync.say("daemon already running (pid $pid); use `ccsync service stop` first")?
+    }
+    let log = p.logfile()
+    let pid = launch(log) catch {
+        // Give the claim back, or the next start would find it taken.
+        e => { ccsync.snapshot.discard(p.pidfile()); fail e }
+    }
+    ccsync.disk.put(p.pidfile(), std.bytes.of_str("$pid"))?
+    ccsync.say("started ccsync daemon detached (pid $pid)\n  logs: $log  (tail -f to follow)\n  stop: ccsync service stop")?
+}
+
+priv fn launch(log: str) -> u32 needs { std.sys.Fs, std.sys.Process } fails { ccsync.Fault } {
+    let cmd = std.sys.command(ccsync.installer.self_path()?)
+    cmd.args = ["daemon"]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: log.clone(), append: true },
+        stderr: .File { path: log.clone(), append: true },
+        own_group: false,
+        reset_sigpipe: true,
+        detached: true,
+    }) catch { std.sys.IoError { kind, .. } => fail ccsync.fault("spawning the detached daemon: ${kind.message()}") }
+    let pid = child.pid()
+    match move std.sys.IoChild.detach(move child) {
+        .Ok(_) => pid,
+        .Err(std.sys.IoDetachError { child: again, .. }) => {
+            std.sys.IoChild.abort(move again)
+            fail ccsync.fault("detaching the daemon failed")
+        }
+    }
+}
+
+pub fn stop(p: ccsync.paths.Places) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ccsync.Fault } {
+    let .Some(pid) = recorded(p) else { return ccsync.say("no daemon pidfile at ${p.pidfile()}; nothing to stop")? }
+    if !is_running(pid) {
+        ccsync.say("daemon (pid $pid) is not running; clearing stale pidfile")?
+    } else if !is_ccsync(pid) {
+        ccsync.say("pid $pid is alive but is not a ccsync process (PID reuse after a crash?); clearing the stale pidfile without signalling it")?
+    } else {
+        std.sys.Process.kill(pid, std.sys.Signal.number(.Term)) catch { e => fail ccsync.fault("failed to signal pid $pid: $e") }
+        ccsync.say("stopped ccsync daemon (pid $pid)")?
+    }
+    ccsync.disk.remove_tree(p.pidfile())?
+}
+
+pub fn status(p: ccsync.paths.Places) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ccsync.Fault } {
+    match recorded(p) {
+        .Some(pid) => {
+            if is_running(pid) && is_ccsync(pid) {
+                ccsync.say("detached daemon: running (pid $pid)\n  logs: ${p.logfile()}")?
+            } else {
+                ccsync.say("detached daemon: not running (stale pidfile, pid $pid)")?
+            }
+        }
+        .None => ccsync.say("detached daemon: not running")?,
+    }
+    let path = unit_path(p)
+    let mac = on_mac()
+    let there = if ccsync.disk.exists(path) { "installed" } else { "not installed" }
+    ccsync.say("${if mac { "agent" } else { "unit" }}: $path ($there)")?
+    let program = if mac { "launchctl" } else { "systemctl" }
+    let args: Vec<str> = if mac { ["list", "com.ccsync.daemon"] } else { ["--user", "--no-pager", "status", "ccsync.service"] }
+    let shown = tool(program, args) catch { e => "$program status unavailable (${e.msg})" }
+    ccsync.say(shown.trim_end())?
+}

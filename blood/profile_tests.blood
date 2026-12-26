@@ -1,0 +1,181 @@
+/// Profiles and layers against real scratch directories.
+namespace ccsync
+
+priv fn live(p: ccsync.paths.Places, model: str) needs { std.sys.Fs } fails { Fault } {
+    put(p.claude, "settings.json", "{\"model\":\"$model\"}")?
+}
+
+test "switching swaps owned components and leaves the rest" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = seed(t.path())?
+        let c = config()?
+        put(p.claude, "skills/work/SKILL.md", "w")?
+        std.sys.Fs.symlink("/somewhere/else", std.path.join(p.claude, "skills/link"))?
+        let _ = ccsync.profile.create(p, c, "work", "", true)?
+        let _ = ccsync.profile.create(p, c, "home", "", false)?
+        let _ = ccsync.profile.switch(p, c, "work", true)?
+
+        // An edit made while `work` is active goes into its store, not away.
+        put(p.claude, "CLAUDE.md", "late edit")?
+        let r = ccsync.profile.switch(p, c, "home", true)?
+        assert r.from == .Some("work") && r.applied == 0
+        assert ccsync.disk.kind_at(std.path.join(p.claude, "skills")) is .None
+        assert ccsync.disk.kind_at(std.path.join(p.claude, "settings.json")) is .None
+        assert ccsync.disk.is_dir(std.path.join(p.claude, "projects"))
+        assert text(p.claude, "settings.local.json")? == "{}"
+        // `~/.claude.json` lost the servers, and nothing else.
+        let cj = ccsync.json.parse(ccsync.disk.read_text(p.claude_json)?, "")?
+        assert cj.get("mcpServers") is .None && cj.get_str("token") == .Some("t")
+
+        assert ccsync.profile.rollback(p, c, true)? == "switched back to \"work\""
+        assert text(p.claude, "CLAUDE.md")? == "late edit"
+        assert std.sys.Fs.read_link(std.path.join(p.claude, "skills/link"))? == "/somewhere/else"
+        assert ccsync.json.parse(ccsync.disk.read_text(p.claude_json)?, "")?.get("mcpServers") is .Some(_)
+        assert ccsync.profile.diff(p, c, "work")?.is_empty()
+    }
+}
+
+test "rolling back the first switch restores the state before it" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = seed(t.path())?
+        let c = config()?
+        let _ = ccsync.profile.create(p, c, "empty", "", false)?
+        let _ = ccsync.profile.switch(p, c, "empty", true)?
+        put(p.claude, "CLAUDE.md", "mine")?
+        let _ = ccsync.profile.rollback(p, c, true)?
+        assert text(p.claude, "skills/a/SKILL.md")? == "a"
+        assert ccsync.disk.kind_at(std.path.join(p.claude, "CLAUDE.md")) is .None
+        assert text(ccsync.profile.data_of(p, "empty"), "CLAUDE.md")? == "mine"
+        assert ccsync.profile.active(p)? is .None
+    }
+}
+
+test "a profile's new hooks always ask, and other commands ask until approved" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = seed(t.path())?
+        let c = config()?
+        live(p, "m")?
+        let _ = ccsync.profile.create(p, c, "x", "", true)?
+        assert ccsync.profile.unvetted(p, c, "x")?.is_empty()
+        // What a sync would bring.
+        put(ccsync.profile.data_of(p, "x"), "settings.json", "{\"env\":{\"A\":\"1\"},\"statusLine\":{\"command\":\"s\"},\"hooks\":{\"Stop\":[{\"command\":\"h\"}]}}")?
+        put(std.path.join(p.profiles(), "x"), "mcp-servers.json", "{\"mcpServers\":{\"new\":{\"command\":\"run-me\"}}}")?
+        let ask = ccsync.profile.unvetted(p, c, "x")?
+        assert ask.len() == 4 && ask.contains("h") && ask.contains("env: A=1")
+        assert message(try { let _ = ccsync.profile.switch(p, c, "x", false)? }).contains("non-interactively")
+        assert ccsync.profile.active(p)? is .None && text(p.claude, "settings.json")? == "{\"model\":\"m\"}"
+
+        let _ = ccsync.profile.switch(p, c, "x", true)?
+        let _ = ccsync.profile.create(p, c, "y", "", false)?
+        let _ = ccsync.profile.switch(p, c, "y", true)?
+        // Approved for `x` now, all but the hook.
+        assert ccsync.profile.unvetted(p, c, "x")? == ["h"]
+        // A new profile of that name starts from nothing.
+        ccsync.profile.delete(p, "x")?
+        assert !ccsync.disk.read_text(std.path.join(p.profiles(), "trusted.json"))?.contains("run-me")
+    }
+}
+
+test "a failed switch puts everything back" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = seed(t.path())?
+        let c = config()?
+        let _ = ccsync.profile.create(p, c, "bad", "", false)?
+        put(ccsync.profile.data_of(p, "bad"), "CLAUDE.md", "new")?
+        put(ccsync.profile.data_of(p, "bad"), "skills/.credentials.json", "{}")?
+        let why = message(try { let _ = ccsync.profile.switch(p, c, "bad", true)? })
+        assert why.contains("previous state restored") && why.contains("credential")
+        assert text(p.claude, "skills/a/SKILL.md")? == "a"
+        assert ccsync.disk.kind_at(std.path.join(p.claude, "CLAUDE.md")) is .None
+        assert ccsync.profile.active(p)? is .None
+    }
+}
+
+test "profiles can't own shared state, credentials or anything outside" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = seed(t.path())?
+        let c = config()?
+        let _ = ccsync.profile.create(p, c, "x", "", false)?
+        for bad in ["../x", "/etc", "a/b", "..", ".", "", "Projects", "todos", "ccsync-profiles", ".credentials.json", ".claude.json"] {
+            put(std.path.join(p.profiles(), "x"), "profile.toml", "components = ['$bad']")?
+            assert (try ccsync.profile.components(p, c, "x")).is_err()
+            assert (try ccsync.profile.switch(p, c, "x", true)).is_err()
+        }
+        for bad in ["", ".x", "a/b", "..", "active.json", "trusted.json", "a b"] {
+            assert (try ccsync.profile.create(p, c, bad, "", false)).is_err()
+        }
+        put(p.claude, "skills/.credentials.json", "{}")?
+        assert message(try { let _ = ccsync.profile.create(p, c, "y", "", true)? }).contains("credential")
+    }
+}
+
+priv fn layered(components: str) -> ccsync.config.Config fails { Fault } {
+    ccsync.config.parse("[[layers]]\nname = 'team'\nremote = 'x'\ncomponents = [$components]", "h")?
+}
+
+priv fn use_layer(p: ccsync.paths.Places, components: str, yes: bool = false) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    let c = layered(components)?
+    ccsync.layer.apply(p, c, ccsync.layer.find(c, "team")?, ccsync.layer.Consent { hooks: yes })?
+}
+
+test "a layer adds only its declared components, after vetting them" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = seed(t.path())?
+        let dir = std.path.join(p.layers(), "team")
+        put(dir, "skills/b/SKILL.md", "b")?
+        put(dir, "agents/x.md", "x")?
+        put(dir, ".git/HEAD", "x")?
+        put(dir, "ccsync-codex/config.toml", "notify = ['x']")?
+        put(dir, "ccsync-profiles/x/profile.toml", "")?
+        assert use_layer(p, "'skills/', 'ccsync-codex', 'ccsync-profiles'")? == ["skills/b/SKILL.md"]
+        assert text(p.claude, "skills/a/SKILL.md")? == "a"
+        assert !ccsync.disk.exists(p.codex) && !ccsync.disk.exists(p.profiles())
+
+        put(dir, "settings.json", "{\"statusLine\":{\"command\":\"x\"}}")?
+        assert message(try { let _ = use_layer(p, "'settings.json'")? }).contains("non-interactively")
+        assert use_layer(p, "'settings.json'", true)?.len() == 1
+        assert text(p.claude, "settings.json")?.contains("\"model\"")
+
+        put(dir, "agents/k.json", "{\"k\":\"sk-${"a1B2".repeat(8)}\"}")?
+        assert message(try { let _ = use_layer(p, "'agents'")? }).contains("secret")
+        assert !ccsync.disk.exists(std.path.join(p.claude, "agents"))
+        put(dir, "commands/.credentials.json", "{}")?
+        assert message(try { let _ = use_layer(p, "'commands'")? }).contains("credential")
+    }
+}
+
+test "service files take paths literally or refuse them" {
+    let u = ccsync.service.unit("/opt/My \"Tools\"/100%/$$x\\y", "/e/50%/env")?
+    assert u.contains("ExecStart=\"/opt/My \\\"Tools\\\"/100%%/$$$$x\\\\y\" daemon\n")
+    assert u.contains("EnvironmentFile=-/e/50%%/env\n")
+    assert (try ccsync.service.unit("/a\nExecStart=/evil", "/e")).is_err()
+    let l = ccsync.service.plist("/a & b/<c>'\"", "/e", "/h")?
+    assert l.contains("<string>/a &amp; b/&lt;c&gt;&apos;&quot;</string>")
+    assert (try ccsync.service.plist("/a", "/e\n", "/h")).is_err()
+}
+
+test "a pidfile is claimed once, and a stale one is cleared" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = ccsync.paths.Places.at(t.path())
+        // Process 1 is alive and isn't ccsync; the rest are not process ids.
+        for stale in ["1", "", "junk", "0", "99999999999"] {
+            ccsync.disk.put(p.pidfile(), std.bytes.of_str(stale))?
+            assert ccsync.service.claim(p)? is .None
+            assert ccsync.disk.read_text(p.pidfile())? == "${std.sys.Process.pid()}"
+        }
+    }
+}

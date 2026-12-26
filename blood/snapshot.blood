@@ -9,10 +9,6 @@ namespace ccsync.snapshot
 /// Reserved top-level names in `data/` that don't belong in `~/.claude`.
 pub const PROFILES: str = "ccsync-profiles"
 
-pub const CODEX: str = "ccsync-codex"
-
-pub const COPILOT: str = "ccsync-copilot"
-
 /// Files of the profile store that stay on their machine: the active-profile journal, and the
 /// record of commands approved here. Neither is captured, nor accepted from a snapshot.
 pub fn is_machine_local(inner: str) -> bool { inner == "active.json" || inner == "trusted.json" }
@@ -28,6 +24,31 @@ pub struct Options {
 priv struct Planned {
     abs: str
     rel: str
+    /// Whose home it comes from, when not Claude Code's.
+    tool: Option<ccsync.tools.Tool>
+}
+
+/// Which home is being walked: decides the prefix in the snapshot and the exclude rules.
+@derive(Copy)
+priv enum Origin {
+    Claude
+    Profiles
+    Other { tool: ccsync.tools.Tool }
+}
+
+priv fn Origin.staged(o: Origin, inner: str) -> str {
+    match o {
+        .Claude => inner.clone(),
+        .Profiles => "$PROFILES/$inner",
+        .Other { tool } => "${tool.component()}/$inner",
+    }
+}
+
+priv fn Origin.excludes(o: Origin, c: ccsync.config.Config, inner: str) -> bool {
+    match o {
+        .Other { tool } => c.tool(tool).is_excluded(inner),
+        _ => c.is_excluded(o.staged(inner)),
+    }
 }
 
 /// What a snapshot takes, sorted by path, and the symlinks it leaves behind.
@@ -40,20 +61,27 @@ pub struct Plan {
 /// relative path is refused, since it could reach `~/.claude.json` from outside the tree.
 pub fn plan(p: ccsync.paths.Places, c: ccsync.config.Config) -> Plan needs { std.sys.Fs } fails { ccsync.Fault } {
     let out = Plan { files: [], symlinks: [] }
-    for raw in c.include {
-        if !ccsync.disk.is_plain(ccsync.config.trim_slash(raw)) {
-            fail ccsync.fault("invalid include entry \"$raw\": must be a relative path inside the claude dir (no absolute paths, `.` or `..` components)")
-        }
-    }
+    check_includes(c.include)?
     for raw in c.include {
         let entry = ccsync.config.trim_slash(raw)
         // `todos` is per-session state, so it goes with the sessions.
         if (entry == "projects" || entry == "todos") && !c.include_sessions { continue }
-        add(p.claude, entry, "", c, mut out)?
+        add(p.claude, entry, .Claude, c, mut out)?
     }
     if c.profiles_sync && ccsync.disk.is_dir(p.profiles()) {
         for e in ccsync.disk.list(p.profiles())? {
-            if !is_machine_local(e.name) { add(p.profiles(), e.name, "$PROFILES/", c, mut out)? }
+            if !is_machine_local(e.name) { add(p.profiles(), e.name, .Profiles, c, mut out)? }
+        }
+    }
+    for tool in ccsync.tools.ALL {
+        let home = p.tool(tool)
+        if !c.tool(tool).enabled || !ccsync.disk.is_dir(home) { continue }
+        let include = c.tool(tool).include.clone()
+        check_includes(include)?
+        for raw in include {
+            let entry = ccsync.config.trim_slash(raw)
+            if tool.is_session(entry) && !c.include_sessions { continue }
+            add(home, entry, .Other { tool }, c, mut out)?
         }
     }
     // Overlapping includes name a file twice.
@@ -64,53 +92,71 @@ pub fn plan(p: ccsync.paths.Places, c: ccsync.config.Config) -> Plan needs { std
     out
 }
 
+priv fn check_includes(entries: Vec<str>) fails { ccsync.Fault } {
+    for raw in entries {
+        if !ccsync.disk.is_plain(ccsync.config.trim_slash(raw)) {
+            fail ccsync.fault("invalid include entry \"$raw\": must be a relative path inside the claude dir (no absolute paths, `.` or `..` components)")
+        }
+    }
+}
+
 /// Adds `entry` of `base`, a file or a whole tree. No symlink is followed, wherever it sits: one
 /// could point anywhere, credentials included.
-priv fn add(base: str, entry: str, prefix: str, c: ccsync.config.Config, mut out: Plan) needs { std.sys.Fs } fails { ccsync.Fault } {
+priv fn add(base: str, entry: str, from: Origin, c: ccsync.config.Config, mut out: Plan) needs { std.sys.Fs } fails { ccsync.Fault } {
     if ccsync.disk.symlink_on_path(base, entry) is .Some(link) {
-        let rel = "$prefix$link"
-        if !c.is_excluded(rel) { out.symlinks.push(rel) }
+        if !from.excludes(c, link) && !from.excludes(c, entry) { out.symlinks.push(from.staged(link)) }
         return
     }
     let root = std.path.join(base, entry)
     match ccsync.disk.kind_at(root) {
-        .Some(.File) => add_node(root, "$prefix$entry", .File, c, mut out)?,
+        .Some(.File) => add_node(base, entry, .File, from, c, mut out)?,
         // Nested git metadata can't be committed inside the sync repo, and that history already
         // has a remote of its own.
         .Some(.Dir) => {
             for n in ccsync.disk.walk(root, true)? {
-                add_node(std.path.join(root, n.rel), "$prefix$entry/${n.rel}", n.kind, c, mut out)?
+                add_node(base, "$entry/${n.rel}", n.kind, from, c, mut out)?
             }
         }
         _ => {}
     }
 }
 
-priv fn add_node(abs: str, rel: str, kind: std.sys.FileKind, c: ccsync.config.Config, mut out: Plan) fails { ccsync.Fault } {
+priv fn add_node(base: str, inner: str, kind: std.sys.FileKind, from: Origin, c: ccsync.config.Config, mut out: Plan) fails { ccsync.Fault } {
     match kind {
-        .Symlink => { if !c.is_excluded(rel) { out.symlinks.push(rel.clone()) } }
+        .Symlink => { if !from.excludes(c, inner) { out.symlinks.push(from.staged(inner)) } }
         .File => {
+            let rel = from.staged(inner)
+            let tool: Option<ccsync.tools.Tool> = if from is .Other { tool } { .Some(tool) } else { .None }
             // Before the exclude check: a credential file in the tree is worth stopping for.
-            if ccsync.redact.is_credential(ccsync.redact.leaf(rel)) {
-                fail ccsync.fault("refusing to include credential file: $rel")
+            if ccsync.redact.is_credential(ccsync.redact.leaf(rel)) || (tool is .Some(t) && t.is_credential(inner)) {
+                fail ccsync.credential_fault(rel)
             }
-            if !c.is_excluded(rel) { out.files.push(Planned { abs: abs.clone(), rel: rel.clone() }) }
+            if !from.excludes(c, inner) { out.files.push(Planned { abs: std.path.join(base, inner), rel, tool }) }
         }
         _ => {}
     }
+}
+
+/// How far a snapshot is.
+@derive(Copy, Eq, Show)
+pub struct Progress {
+    pub files_done: u64 = 0
+    /// 0 while the files are still being listed.
+    pub files: u64 = 0
 }
 
 /// Builds the snapshot into `staging`, unless `dry_run`. The new
 /// snapshot replaces the old one whole, and only once complete.
 pub fn build(p: ccsync.paths.Places, c: ccsync.config.Config, staging: str, o: Options) -> ccsync.manifest.Manifest needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { ccsync.Fault } {
-    if c.other_tools.len() > 0 {
-        // Capturing without them would publish a snapshot that drops them from the backup.
-        fail ccsync.fault("the config enables [${std.text.join(c.other_tools, "] and [")}], which the Blood version can't capture; use the Rust ccsync, or set `enabled = false`")
-    }
+    build_watched(p, c, staging, o) { _ => }?
+}
+
+/// [[build]], telling `watch` after every file.
+pub fn build_watched(p: ccsync.paths.Places, c: ccsync.config.Config, staging: str, o: Options, watch: |Progress| -> ()) -> ccsync.manifest.Manifest needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { ccsync.Fault } {
     let files = plan(p, c)?.files
-    if o.dry_run { return capture(p, c, files, .None, o.allow_secrets)? }
+    if o.dry_run { return capture(p, c, files, .None, o.allow_secrets, watch)? }
     let fresh = open_incoming(staging)?
-    let m = capture(p, c, files, .Some(std.path.join(fresh, "data")), o.allow_secrets) catch {
+    let m = capture(p, c, files, .Some(std.path.join(fresh, "data")), o.allow_secrets, watch) catch {
         e => { discard(fresh); fail e }
     }
     m.write(fresh) catch { e => { discard(fresh); fail e } }
@@ -119,7 +165,7 @@ pub fn build(p: ccsync.paths.Places, c: ccsync.config.Config, staging: str, o: O
 }
 
 /// Scans, hashes and, given a `data` directory, stages every planned file.
-priv fn capture(p: ccsync.paths.Places, c: ccsync.config.Config, files: Vec<Planned>, data: Option<str>, allow_secrets: bool) -> ccsync.manifest.Manifest needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ccsync.Fault } {
+priv fn capture(p: ccsync.paths.Places, c: ccsync.config.Config, files: Vec<Planned>, data: Option<str>, allow_secrets: bool, watch: |Progress| -> ()) -> ccsync.manifest.Manifest needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ccsync.Fault } {
     let scanner = ccsync.redact.Scanner.new()?
     let m = ccsync.manifest.Manifest {
         manifest_version: ccsync.manifest.VERSION,
@@ -135,15 +181,21 @@ priv fn capture(p: ccsync.paths.Places, c: ccsync.config.Config, files: Vec<Plan
 
     for f in files {
         let bytes = ccsync.disk.read(f.abs)?
+        let transcript = ccsync.redact.is_transcript(f.rel)
+        if f.tool is .Some(tool) {
+            let inner = f.rel[tool.component().len() + 1..].clone()
+            if ccsync.tools.staged(tool, inner, bytes) is .Some(text) { bytes = std.bytes.of_str(text) }
+            // A session's YAML metadata discusses the same things its transcript does.
+            transcript = transcript || (tool.is_session(inner) && ccsync.redact.is_scanned(f.rel))
+        }
         if !allow_secrets {
-            let transcript = ccsync.redact.is_transcript(f.rel)
             // Invalid bytes decode to U+FFFD, so one can't smuggle a secret past the scan.
             if transcript && c.transcripts == .Redact {
                 if scanner.redact(std.text.from_utf8_lossy(bytes)) is .Some(r) {
                     m.redacted_spans += r.spans
                     bytes = std.bytes.of_str(r.text)
                 }
-            } else if (transcript && c.transcripts == .Abort) || ccsync.redact.is_scanned(f.rel) {
+            } else if (transcript && c.transcripts == .Abort) || (!transcript && ccsync.redact.is_scanned(f.rel)) {
                 if scanner.scan(std.text.from_utf8_lossy(bytes)) is .Some(hint) {
                     fail ccsync.secret_fault(f.rel, hint)
                 }
@@ -151,6 +203,7 @@ priv fn capture(p: ccsync.paths.Places, c: ccsync.config.Config, files: Vec<Plan
         }
         // The hash is of what lands in staging, redactions included: restore checks it.
         stage(mut m, data, f.rel, bytes)?
+        watch(Progress { files_done: m.files.len(), files: files.len() })
     }
 
     if c.include_sessions { m.project_roots = project_roots(p)? }

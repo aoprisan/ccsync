@@ -19,13 +19,17 @@ enum Cli {
     }
     /// Show what a snapshot would capture (same as `snapshot --dry-run`)
     Status {}
-    /// Publish the staged snapshot to the git remote
+    /// Publish the staged snapshot to the git remote, or to an encrypted archive
     Push {
+        @cli.Command(help: "Write an encrypted archive to this path instead of pushing to git", value_name: "FILE")
+        archive: Option<str>,
         @cli.Command(help: "Git remote URL (overrides config)", value_name: "URL")
         remote: Option<str>,
     }
-    /// Fetch a snapshot from the git remote into staging
+    /// Fetch a snapshot from the git remote, or from an encrypted archive, into staging
     Pull {
+        @cli.Command(help: "Read an encrypted archive from this path instead of pulling from git", value_name: "FILE")
+        archive: Option<str>,
         @cli.Command(help: "Git remote URL (overrides config)", value_name: "URL")
         remote: Option<str>,
         @cli.Command(help: "Another machine's snapshot (see `ccsync machines`)", value_name: "MACHINE")
@@ -80,6 +84,8 @@ enum Cli {
     }
     /// Snapshot, then push
     Backup {
+        @cli.Command(help: "Write an encrypted archive to this path instead of pushing to git", value_name: "FILE")
+        archive: Option<str>,
         @cli.Command(help: "Git remote URL (overrides config)", value_name: "URL")
         remote: Option<str>,
         @cli.Command(help: "Include config files even if they look like they contain secrets")
@@ -87,10 +93,110 @@ enum Cli {
         @cli.Command(help: "List what would be backed up, and where, without doing it")
         dry_run: bool,
     }
+    /// Snapshot, then write an encrypted archive (passphrase in CCSYNC_PASSPHRASE)
+    Export {
+        @cli.Command(positional: true, help: "Archive to write, e.g. claude-backup.tar.gz.age")
+        file: str,
+        @cli.Command(help: "Include config files even if they look like they contain secrets")
+        allow_secrets: bool,
+    }
+    /// Read an encrypted archive into staging
+    Import {
+        @cli.Command(positional: true, help: "Archive to read")
+        file: str,
+    }
+    /// Named profiles: settings, memory, agents, skills, commands and MCP servers you switch between
+    Profile { action: ProfileAction }
+    /// Read-only shared layers ([[layers]] in the config), e.g. a team's skills repo
+    Layer { action: LayerAction }
+    /// Browse, make and delete backups in a terminal interface
+    Tui {}
+    /// Copy this program into a bin directory on your PATH
+    Install {}
+    /// Run the background backup loop in the foreground
+    Daemon {}
+    /// Manage the background service (systemd user unit or launchd agent)
+    Service { action: ServiceAction }
+}
+
+@derive(cli.Command)
+pub enum ProfileAction {
+    /// List profiles; the active one is marked
+    List {}
+    /// Create a profile
+    Create {
+        @cli.Command(positional: true, help: "Letters, digits, '-' and '_'")
+        name: str,
+        @cli.Command(help: "Capture the current ~/.claude components into it")
+        from_current: bool,
+        @cli.Command(help: "Shown by `profile list` and `profile show`", value_name: "TEXT")
+        description: Option<str>,
+    }
+    /// Capture the active profile's live edits, then swap in this one
+    Switch {
+        @cli.Command(positional: true, help: "Profile to switch to")
+        name: str,
+        @cli.Command(help: "Accept the profile's hooks and other commands without confirmation")
+        yes: bool,
+    }
+    /// Show a profile's description, components and MCP servers
+    Show {
+        @cli.Command(positional: true, help: "Profile to show")
+        name: str,
+    }
+    /// Show how the live ~/.claude differs from a profile's store
+    Diff {
+        @cli.Command(positional: true, help: "Profile to compare with")
+        name: str,
+    }
+    /// Delete a profile's store (refused while it is active)
+    Delete {
+        @cli.Command(positional: true, help: "Profile to delete")
+        name: str,
+    }
+    /// Undo the last switch
+    Rollback {
+        @cli.Command(help: "Accept the restored profile's hooks and other commands without confirmation")
+        yes: bool,
+    }
+}
+
+@derive(cli.Command)
+pub enum LayerAction {
+    /// List the configured layers
+    List {}
+    /// Clone or update one layer, or all of them
+    Pull {
+        @cli.Command(positional: true, help: "Layer to pull (default: all)")
+        name: Option<str>,
+    }
+    /// Copy a layer's declared components into ~/.claude
+    Apply {
+        @cli.Command(positional: true, help: "Layer to apply")
+        name: str,
+        @cli.Command(help: "Accept the layer's hooks and other commands without confirmation")
+        yes: bool,
+        @cli.Command(help: "Apply files even if they look like they contain secrets")
+        allow_secrets: bool,
+    }
+}
+
+@derive(cli.Command, Copy)
+pub enum ServiceAction {
+    /// Write the service unit, register it and start it
+    Install {}
+    /// Stop the service and remove its unit
+    Uninstall {}
+    /// Run the daemon detached, without a service manager
+    Start {}
+    /// Stop a daemon started with `service start`
+    Stop {}
+    /// Report whether the service is installed or running
+    Status {}
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
         try {
             run(cli.parse<Cli>(std.os.args())?)?
             0
@@ -101,21 +207,23 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn say(line: str) needs { std.sys.Stdio } fails { Fault } {
-    std.sys.Stdio.write_out("$line\n") catch {
-        std.sys.IoError { kind, .. } => fail fault("writing output: ${kind.message()}")
-    }
-}
-
-priv fn run(command: Cli) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Fault } {
+priv fn run(command: Cli) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } fails { Fault } {
     let p = ccsync.paths.Places.from_env()?
     let c = ccsync.config.load(p.config())?
     match command {
         .Init { remote } => init(p, c, remote)?,
         .Snapshot { dry_run, allow_secrets } => take(p, c, ccsync.snapshot.Options { dry_run, allow_secrets })?,
         .Status {} => take(p, c, ccsync.snapshot.Options { dry_run: true })?,
-        .Push { remote } => push(p, c, remote)?,
-        .Pull { remote, from, at } => pull(p, c, remote, from, at)?,
+        .Push { archive, remote } => push(p, c, archive, remote)?,
+        .Pull { archive, remote, from, at } => {
+            if archive is .Some(file) {
+                if from is .Some(_) || at is .Some(_) { fail fault("--from/--at select git snapshots and cannot combine with --archive") }
+                ccsync.archive.extract(file, p.staging(), ccsync.archive.passphrase()?)?
+                say("imported snapshot from $file\n  staged at ${p.staging()} — run `ccsync restore` to apply")?
+            } else {
+                pull(p, c, remote, from, at)?
+            }
+        }
         .Restore { dry_run, no_remap, overwrite, yes, only } => {
             restore(p, c, ccsync.restore.Options { dry_run, remap: !no_remap, overwrite, yes, only: only.clone() })?
         }
@@ -126,17 +234,62 @@ priv fn run(command: Cli) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sy
             pull(p, c, remote, from, .Some(commit.clone()))?
             restore(p, c, ccsync.restore.Options { yes, only: only.clone() })?
         }
-        .Backup { remote, allow_secrets, dry_run } => {
-            // Before the snapshot: without a remote the work would be for nothing.
-            let url = remote_of(c, remote)?
+        .Backup { archive, remote, allow_secrets, dry_run } => {
+            if !dry_run {
+                // Before the snapshot: without these the work would be for nothing.
+                if archive is .Some(_) { let _ = ccsync.archive.passphrase()? } else { let _ = remote_of(c, remote)? }
+            }
             take(p, c, ccsync.snapshot.Options { dry_run, allow_secrets })?
-            if dry_run { say("would push snapshot to $url")? } else { push(p, c, remote)? }
+            if !dry_run { return push(p, c, archive, remote)? }
+            if archive is .Some(file) { return say("would write encrypted archive to $file")? }
+            match (try remote_of(c, remote)) {
+                .Ok(url) => say("would push snapshot to $url")?,
+                .Err(e) => say("would push to a git remote, but ${e.msg}")?,
+            }
         }
+        .Export { file, allow_secrets } => {
+            let _ = ccsync.archive.passphrase()?
+            take(p, c, ccsync.snapshot.Options { allow_secrets })?
+            push(p, c, .Some(file.clone()), .None)?
+        }
+        .Import { file } => {
+            ccsync.archive.extract(file, p.staging(), ccsync.archive.passphrase()?)?
+            say("imported snapshot to ${p.staging()} — run `ccsync restore` to apply")?
+        }
+        .Profile { action } => profile(p, c, action)?,
+        .Layer { action } => layer(p, c, action)?,
+        .Tui {} => {
+            pin(p, c)
+            // Its worker thread can't call getenv.
+            provide { std.sys.Env.Snapshot } { ccsync.screen.run(p, c)? }
+        }
+        .Install {} => ccsync.installer.run(p.home)?,
+        .Daemon {} => {
+            if c.service.enabled { pin(p, c) }
+            ccsync.service.run(p, c)?
+        }
+        .Service { action } => match action {
+            .Install {} => ccsync.service.install(p, c)?,
+            .Uninstall {} => ccsync.service.uninstall(p)?,
+            .Start {} => ccsync.service.start(p, c)?,
+            .Stop {} => ccsync.service.stop(p)?,
+            .Status {} => ccsync.service.status(p)?,
+        },
+    }
+}
+
+/// Records this machine's id the first time anything publishes, so that a hostname change later
+/// doesn't start a second history. A config that can't be written only means trying again.
+priv fn pin(p: ccsync.paths.Places, c: ccsync.config.Config) needs { std.sys.Fs, std.sys.Stdio } {
+    if c.machine_id is .Some(_) { return }
+    match (try ccsync.config.set_key(p.config(), "machine_id", c.machine)) {
+        .Ok(_) => std.sys.Stdio.eprintln("recorded machine_id = \"${c.machine}\" in the config"),
+        .Err(_) => {}
     }
 }
 
 priv fn remote_of(c: ccsync.config.Config, explicit: Option<str>) -> str fails { Fault } {
-    explicit.clone() ?? c.remote.clone() ?? { fail fault("no remote configured; run `ccsync init --remote <git-url>`, or pass --remote") }
+    explicit.clone() ?? c.remote.clone() ?? { fail no_remote() }
 }
 
 priv fn init(p: ccsync.paths.Places, c: ccsync.config.Config, remote: Option<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Fault } {
@@ -171,8 +324,18 @@ pub fn human_size(bytes: u64) -> str {
 priv fn take(p: ccsync.paths.Places, c: ccsync.config.Config, o: ccsync.snapshot.Options) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Fault } {
     let m = ccsync.snapshot.build(p, c, p.staging(), o)?
     let total: u64 = 0
-    for f in m.files { total += f.size }
-    say("${if o.dry_run { "would capture" } else { "captured" }} ${m.files.len()} files (${human_size(total)}) from ${p.claude}")?
+    let mine: u64 = 0
+    let by_tool: Map<str, u64> = Map.new()
+    for f in m.files {
+        let top = f.rel_path.split("/")[0].clone()
+        if ccsync.tools.of_component(top) is .Some(_) {
+            let _ = by_tool.put(top.clone(), (by_tool.lookup(top) ?? 0) + 1)
+        } else {
+            total += f.size
+            mine += 1
+        }
+    }
+    say("${if o.dry_run { "would capture" } else { "captured" }} $mine files (${human_size(total)}) from ${p.claude}")?
     if o.dry_run {
         for f in m.files { say("  copy ${f.rel_path} -> data/${f.rel_path} (${human_size(f.size)})")? }
     }
@@ -185,6 +348,22 @@ priv fn take(p: ccsync.paths.Places, c: ccsync.config.Config, o: ccsync.snapshot
         say("  warning: not classified by include/exclude (never synced): ${std.text.join(unknown, ", ")}")?
         say("    add them to `include` or `exclude` in the config to silence this")?
     }
+    for t in ccsync.tools.ALL {
+        let name = t.label()
+        let home = p.tool(t)
+        if !c.tool(t).enabled {
+            if ccsync.disk.is_dir(home) {
+                say("  note: $name state found at $home but not synced; enable with `[$name] enabled = true`")?
+            }
+            continue
+        }
+        say("  ${by_tool.lookup(t.component()) ?? 0} $name file(s) from $home")?
+        let odd = ccsync.tools.unclassified(home, c.tool(t))?
+        if odd.len() > 0 {
+            say("  warning: $name entries not classified by include/exclude (never synced): ${std.text.join(odd, ", ")}")?
+            say("    add them to `[$name] include` or `exclude` in the config to silence this")?
+        }
+    }
     let links = ccsync.snapshot.plan(p, c)?.symlinks
     if links.len() > 0 {
         say("  warning: ${links.len()} symlink(s) skipped (links are never followed, so their targets are not synced): ${std.text.join(links, ", ")}")?
@@ -195,20 +374,20 @@ priv fn take(p: ccsync.paths.Places, c: ccsync.config.Config, o: ccsync.snapshot
     if !o.dry_run { say("  staged at ${p.staging()}")? }
 }
 
-priv fn push(p: ccsync.paths.Places, c: ccsync.config.Config, remote: Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Fault } {
+priv fn push(p: ccsync.paths.Places, c: ccsync.config.Config, archive: Option<str>, remote: Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Fault } {
     let staging = p.staging()
     ccsync.snapshot.require_staged(staging)?
+    if archive is .Some(file) {
+        ccsync.archive.create(staging, file, ccsync.archive.passphrase()?)?
+        return say("wrote encrypted archive to $file")?
+    }
     let url = remote_of(c, remote)?
     let marker = ccsync.paths.pulled_marker(staging)
     if ccsync.disk.exists(marker) {
         let source = ccsync.disk.read_text(marker)?.trim()
         fail fault("staging holds a pulled snapshot ($source), not this machine's state; pushing it would overwrite machines/${c.machine} with it. Run `ccsync snapshot` (or `ccsync backup`) first")
     }
-    if c.machine_id is .None {
-        // Pinned on the first push, so a hostname change later doesn't start a second history.
-        ccsync.config.set_key(p.config(), "machine_id", c.machine)?
-        std.sys.Stdio.eprintln("recorded machine_id = \"${c.machine}\" in the config")
-    }
+    pin(p, c)
     ccsync.git.push(p, url, staging, c.machine)?
     say("pushed snapshot to $url (machine ${c.machine})")?
 }
@@ -228,7 +407,20 @@ priv fn restore(p: ccsync.paths.Places, c: ccsync.config.Config, o: ccsync.resto
     }
     if r.backup is .Some(to) { say("backed up existing ${p.claude} to $to")? }
     if r.claude_json_backup is .Some(to) { say("backed up existing ${p.claude_json} to $to")? }
-    say("${if o.dry_run { "would restore" } else { "restored" }} ${r.files.len()} files to ${p.claude}")?
+    for to in r.tool_backups { say("backed up replaced files to $to")? }
+    let did = if o.dry_run { "would restore" } else { "restored" }
+    let mine = r.files.len()
+    let others: Vec<str> = []
+    for t in ccsync.tools.ALL {
+        let n: u64 = 0
+        for f in r.files {
+            if f.starts_with("${t.component()}/") { n += 1 }
+        }
+        mine -= n
+        if n > 0 { others.push("$did $n ${t.label()} file(s) to ${p.tool(t)}") }
+    }
+    say("$did $mine files to ${p.claude}")?
+    for line in others { say(line)? }
     if r.mcp_servers > 0 {
         say("${if o.dry_run { "would merge" } else { "merged" }} ${r.mcp_servers} local MCP server(s) into ${p.claude_json}")?
     }
@@ -271,4 +463,90 @@ priv fn machines(p: ccsync.paths.Places, c: ccsync.config.Config, remote: Option
         say("${if name == c.machine { "* " } else { "  " }}$name  —  host ${m.source_host}, ${m.files.len()} file(s), ${m.created_at}, ccsync ${m.ccsync_version}")?
     }
     say("pull another machine's snapshot with `ccsync pull --from <machine>`")?
+}
+
+priv fn layer(p: ccsync.paths.Places, c: ccsync.config.Config, action: LayerAction) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Fault } {
+    match action {
+        .List {} => {
+            if c.layers.is_empty() {
+                say("no layers configured; add a [[layers]] entry to the config, e.g.\n  [[layers]]\n  name = \"team\"\n  remote = \"git@github.com:acme/claude-shared.git\"\n  components = [\"skills\", \"commands\"]")?
+            }
+            for l in c.layers {
+                let state = if ccsync.disk.is_dir(std.path.join(p.layers(), l.label)) { "pulled" } else { "not pulled" }
+                say("  ${l.label}  —  ${l.remote} ($state), components: ${std.text.join(l.components, ", ")}")?
+            }
+        }
+        .Pull { name } => {
+            if name is .Some(one) { let _ = ccsync.layer.find(c, one)? }
+            if c.layers.is_empty() { say("no layers configured; nothing to pull")? }
+            for l in c.layers {
+                if name is .Some(one) && one != l.label { continue }
+                ccsync.layer.pull(p, l)?
+                say("pulled layer \"${l.label}\" from ${l.remote}")?
+            }
+        }
+        .Apply { name, yes, allow_secrets } => {
+            let done = ccsync.layer.apply(p, c, ccsync.layer.find(c, name)?, ccsync.layer.Consent { hooks: yes, secrets: allow_secrets })?
+            say("applied ${done.len()} file(s) from layer \"$name\" into ${p.claude}")?
+        }
+    }
+}
+
+priv fn profile(p: ccsync.paths.Places, c: ccsync.config.Config, action: ProfileAction) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Fault } {
+    match action {
+        .List {} => {
+            let names = ccsync.profile.names(p)?
+            if names.is_empty() { return say("no profiles yet; `ccsync profile create <name> --from-current`")? }
+            for name in names {
+                let about = ccsync.profile.meta(p, name)?.description
+                say("${if is_active(p, name)? { "* " } else { "  " }}$name${if about.is_empty() { "" } else { " — $about" }}")?
+            }
+        }
+        .Create { name, from_current, description } => {
+            let n = ccsync.profile.create(p, c, name, description ?? "", from_current)?
+            say(if from_current { "created profile \"$name\" with $n file(s) from current state" } else { "created empty profile \"$name\"" })?
+        }
+        .Switch { name, yes } => {
+            let r = ccsync.profile.switch(p, c, name, yes)?
+            if r.from is .Some(from) {
+                if from == name { return say("already on \"$name\"; captured ${r.captured} live file(s) into its store")? }
+                say("captured ${r.captured} file(s) back into \"$from\"")?
+            }
+            if r.backup is .Some(dir) { say("backed up previous state to $dir")? }
+            say("switched to \"$name\": ${r.applied} file(s) applied, ${r.mcp_servers} user-scope MCP server(s)")?
+        }
+        .Show { name } => {
+            if !ccsync.profile.exists(p, name) { fail fault("profile \"$name\" does not exist") }
+            say("$name${if is_active(p, name)? { " (active)" } else { "" }}")?
+            let about = ccsync.profile.meta(p, name)?.description
+            if !about.is_empty() { say("  $about")? }
+            for comp in ccsync.profile.components(p, c, name)? {
+                say("  ${if ccsync.disk.exists(std.path.join(ccsync.profile.data_of(p, name), comp)) { "+" } else { "-" }} $comp")?
+            }
+            let n = ccsync.profile.stored_mcp_count(p, name)
+            if n > 0 { say("  + $n user-scope MCP server(s)")? }
+        }
+        .Diff { name } => {
+            let entries = ccsync.profile.diff(p, c, name)?
+            if entries.is_empty() { return say("live state matches profile \"$name\"")? }
+            for e in entries {
+                let tag = match e.state {
+                    .LocalOnly => "live only   ",
+                    .SnapshotOnly => "profile only",
+                    .Changed => "differs     ",
+                }
+                say("  $tag ${e.rel}")?
+            }
+            say("${entries.len()} difference(s); `ccsync profile switch $name` captures live state back when \"$name\" is active")?
+        }
+        .Delete { name } => {
+            ccsync.profile.delete(p, name)?
+            say("deleted profile \"$name\"")?
+        }
+        .Rollback { yes } => say(ccsync.profile.rollback(p, c, yes)?)?,
+    }
+}
+
+priv fn is_active(p: ccsync.paths.Places, name: str) -> bool needs { std.sys.Fs } fails { Fault } {
+    ccsync.profile.active(p)? is .Some(a) && a.name == name
 }

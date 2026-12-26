@@ -99,6 +99,20 @@ priv fn merge_servers(mut holder: ccsync.json.Json, servers: ccsync.json.Json, o
     holder.set("mcpServers", move target)
 }
 
+/// Makes the user-scope servers of `~/.claude.json` those of `doc`, or none, leaving every other
+/// key alone. For profiles, which own that scope rather than add to it.
+pub fn replace_user_scope(path: str, doc: Option<ccsync.json.Json>) -> u64 needs { std.sys.Fs } fails { ccsync.Fault } {
+    let root = read_root(path)?
+    let _ = root.remove("mcpServers")
+    let n: u64 = 0
+    if doc is .Some(d) && d.get("mcpServers") is .Some(servers) && servers.is_filled() {
+        n = servers.members.len()
+        root.set("mcpServers", servers.to_owned())
+    }
+    ccsync.disk.replace(path, std.bytes.of_str(root.pretty()))?
+    n
+}
+
 /// The parsed `~/.claude.json`, or an empty object when it is absent or isn't one.
 pub fn read_root(path: str) -> ccsync.json.Json needs { std.sys.Fs } fails { ccsync.Fault } {
     if !ccsync.disk.exists(path) { return ccsync.json.object() }

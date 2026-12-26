@@ -37,19 +37,6 @@ priv enum Sync {
     BestEffort
 }
 
-/// The cache lock: `flock` on `repo.lock`, the same file the Rust ccsync locks.
-priv fn lock(p: ccsync.paths.Places) -> std.os.Fd needs { std.sys.Fs } fails { ccsync.Fault } {
-    let path = "${p.repo()}.lock"
-    ccsync.disk.make_parent(path)?
-    let fd = std.sys.Fs.open(path, .ReadWriteCreate) catch {
-        std.sys.IoError { kind, .. } => fail ccsync.disk.io_fault("opening", path, kind)
-    }
-    std.sys.Fs.lock(fd, .Exclusive) catch {
-        std.sys.IoError { kind, .. } => { std.sys.Fs.close_quiet(move fd); fail ccsync.disk.io_fault("locking", path, kind) }
-    }
-    fd
-}
-
 priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Env } fails { ccsync.Fault } {
     let cmd = std.sys.command("git")
     // The URL comes from a person or a config: allow real transports only, so `ext::sh -c ...`
@@ -212,7 +199,7 @@ priv fn overlay(cache: str, staging: str, machine: str) needs { std.sys.Fs, std.
 
 /// Publishes the staged snapshot as `machine`'s.
 pub fn push(p: ccsync.paths.Places, remote: str, staging: str, machine: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { ccsync.Fault } {
-    let held = lock(p)?
+    let held = ccsync.disk.lock("${p.repo()}.lock")?
     defer std.sys.Fs.close_quiet(move held)
     let cache = p.repo()
     ensure_clone(cache, remote, .BestEffort)?
@@ -263,7 +250,7 @@ priv fn select(cache: str, from: Option<str>, own: str) -> str needs { std.sys.F
 pub fn pull(p: ccsync.paths.Places, remote: str, staging: str, from: Option<str>, own: str, at: Option<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { ccsync.Fault } {
     // Only a hash, so it can't be read as an option or a ref expression.
     if at is .Some(commit) && !is_hash(commit) { fail ccsync.fault("invalid commit \"$commit\": pass a hash from `ccsync history`") }
-    let held = lock(p)?
+    let held = ccsync.disk.lock("${p.repo()}.lock")?
     defer std.sys.Fs.close_quiet(move held)
     let cache = p.repo()
     ensure_clone(cache, remote, .Strict)?
@@ -296,14 +283,14 @@ pub fn is_hash(s: str) -> bool {
 
 /// A machine's manifest on the remote, without staging anything.
 pub fn remote_manifest(p: ccsync.paths.Places, remote: str, from: Option<str>, own: str) -> ccsync.manifest.Manifest needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { ccsync.Fault } {
-    let held = lock(p)?
+    let held = ccsync.disk.lock("${p.repo()}.lock")?
     defer std.sys.Fs.close_quiet(move held)
     ensure_clone(p.repo(), remote, .Strict)?
     ccsync.manifest.read(select(p.repo(), from, own)?)?
 }
 
 pub fn machines(p: ccsync.paths.Places, remote: str) -> Vec<(str, ccsync.manifest.Manifest)> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { ccsync.Fault } {
-    let held = lock(p)?
+    let held = ccsync.disk.lock("${p.repo()}.lock")?
     defer std.sys.Fs.close_quiet(move held)
     ensure_clone(p.repo(), remote, .Strict)?
     let out: Vec<(str, ccsync.manifest.Manifest)> = []
@@ -317,9 +304,26 @@ pub fn machines(p: ccsync.paths.Places, remote: str) -> Vec<(str, ccsync.manifes
 
 /// The newest `limit` snapshot commits.
 pub fn history(p: ccsync.paths.Places, remote: str, limit: u64) -> Vec<Commit> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { ccsync.Fault } {
-    let held = lock(p)?
+    let held = ccsync.disk.lock("${p.repo()}.lock")?
     defer std.sys.Fs.close_quiet(move held)
     ensure_clone(p.repo(), remote, .Strict)?
+    log(p, limit)
+}
+
+/// The cached history, without asking the remote.
+pub fn cached_history(p: ccsync.paths.Places, limit: u64) -> Vec<Commit> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if !ccsync.disk.exists(std.path.join(p.repo(), ".git")) { return [] }
+    log(p, limit)
+}
+
+/// Makes `dir` a clone of a layer's repository, at its tip.
+pub fn clone_or_update(remote: str, dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { ccsync.Fault } {
+    let held = ccsync.disk.lock("$dir.lock")?
+    defer std.sys.Fs.close_quiet(move held)
+    ensure_clone(dir, remote, .Strict)?
+}
+
+priv fn log(p: ccsync.paths.Places, limit: u64) -> Vec<Commit> needs { std.sys.Process, std.sys.Env } {
     let out: Vec<Commit> = []
     // Fails in a repo without commits, which simply has no history.
     let log = git(p.repo(), ["log", "--pretty=%h%x00%cI%x00%s", "-n", "$limit"]) catch { ccsync.Fault { .. } => return out }

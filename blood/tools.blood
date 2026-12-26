@@ -1,0 +1,294 @@
+/// The other coding agents whose state can travel with Claude Code's: OpenAI's Codex CLI and
+/// GitHub's Copilot CLI. Each home is captured under a reserved component of the snapshot and
+/// goes back to that home on restore, behind the same checks as `~/.claude`. Off by default.
+namespace ccsync.tools
+
+@derive(Copy, Eq, Show)
+pub enum Tool { Codex, Copilot }
+
+pub const ALL: [Tool; 2] = [Tool.Codex, Tool.Copilot]
+
+/// Capture settings, with the tool's own defaults already filled in.
+pub struct Settings {
+    pub enabled: bool
+    pub include: Vec<str>
+    /// Paths below the home; `*` matches within one component.
+    pub exclude: Vec<str>
+}
+
+/// As written in the config and in `restore --only`.
+pub fn Tool.label(t: Tool) -> str {
+    match t {
+        .Codex => "codex",
+        .Copilot => "copilot",
+    }
+}
+
+/// The reserved top-level name in `data/`.
+pub fn Tool.component(t: Tool) -> str { "ccsync-${t.label()}" }
+
+pub fn Tool.home_env(t: Tool) -> str {
+    match t {
+        .Codex => "CODEX_HOME",
+        .Copilot => "COPILOT_HOME",
+    }
+}
+
+pub fn of_component(top: str) -> Option<Tool> {
+    for t in ALL {
+        if t.component() == top { return .Some(t) }
+    }
+    .None
+}
+
+/// The credential file below the tool's home. Never captured or restored, whatever the config
+/// says: Codex keeps its API key or OAuth tokens in `auth.json`, and Copilot its signed-in users
+/// (in plain text when there is no keychain) in `config.json`.
+pub fn Tool.is_credential(t: Tool, inner: str) -> bool {
+    inner == match t {
+        .Codex => "auth.json",
+        .Copilot => "config.json",
+    }
+}
+
+pub fn Tool.default_include(t: Tool) -> Vec<str> {
+    match t {
+        .Codex => [
+            "config.toml", "AGENTS.md", "AGENTS.override.md", "prompts", "skills", "agents", "rules",
+            "hooks.json", "sessions", "archived_sessions", "history.jsonl",
+        ],
+        .Copilot => [
+            "settings.json", "mcp-config.json", "lsp-config.json", "copilot-instructions.md",
+            "instructions", "agents", "skills", "hooks", "session-state", "history-session-state",
+        ],
+    }
+}
+
+/// Credentials, this machine's trust decisions, caches, logs and databases.
+pub fn Tool.default_exclude(t: Tool) -> Vec<str> {
+    match t {
+        .Codex => [
+            "auth.json", "log", "*.sqlite", "*.sqlite-*", "shell_snapshots", "plugins/cache", ".tmp",
+            "tmp", "models_cache.json", "version.json", "installation_id", ".sandbox", ".sandbox-bin",
+            ".sandbox-secrets",
+        ],
+        .Copilot => ["config.json", "permissions-config.json", "command-history-state.json", "logs", "pkg"],
+    }
+}
+
+/// Whether a path below the home is session history, which follows `include_sessions` and has its
+/// secrets redacted rather than refused.
+pub fn Tool.is_session(t: Tool, inner: str) -> bool {
+    let top = inner.split("/")[0].clone()
+    match t {
+        .Codex => top == "sessions" || top == "archived_sessions" || top == "history.jsonl",
+        .Copilot => top == "session-state" || top == "history-session-state",
+    }
+}
+
+/// True when `inner` is an excluded path or below one.
+pub fn Settings.is_excluded(s: Settings, inner: str) -> bool {
+    let parts = inner.split("/")
+    for ex in s.exclude {
+        let want = ccsync.config.trim_slash(ex).split("/")
+        if want.len() > parts.len() { continue }
+        let hit = true
+        for i in 0..want.len() { hit = hit && glob(want[i], parts[i]) }
+        if hit { return true }
+    }
+    false
+}
+
+/// Matches one path component against a pattern whose `*` stands for any run of characters.
+pub fn glob(pattern: str, s: str) -> bool {
+    let parts = pattern.split("*")
+    if parts.len() == 1 { return pattern == s }
+    let head = parts[0]
+    let tail = parts[parts.len() - 1]
+    if s.len() < head.len() + tail.len() || !s.starts_with(head) || !s.ends_with(tail) { return false }
+    let rest = s[head.len()..s.len() - tail.len()].clone()
+    for i in 1..parts.len() - 1 {
+        let at = std.text.find(rest, parts[i]) catch { NotFound { .. } => return false }
+        rest = rest[at + parts[i].len()..].clone()
+    }
+    true
+}
+
+/// Entries of the tool's home that neither list names.
+pub fn unclassified(home: str, s: Settings) -> Vec<str> needs { std.sys.Fs } fails { ccsync.Fault } {
+    let out: Vec<str> = []
+    if !ccsync.disk.is_dir(home) { return out }
+    for e in ccsync.disk.list(home)? {
+        let named = s.is_excluded(e.name)
+        for i in s.include { named = named || ccsync.config.trim_slash(i) == e.name }
+        if !named { out.push(e.name.clone()) }
+    }
+    out
+}
+
+/// The staged form of a file, when it isn't the file itself. Codex's `config.toml` loses its
+/// `[projects]` table: which directories to trust is this machine's decision and no other's.
+pub fn staged(t: Tool, inner: str, bytes: [u8]) -> Option<str> {
+    if t != .Codex || inner != "config.toml" { return .None }
+    let source = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => return .None }
+    let doc = ccsync.tomldoc.parse(source, inner) catch { ccsync.Fault { .. } => return .None }
+    if !doc.remove("projects") { return .None }
+    .Some(ccsync.tomldoc.pretty(doc))
+}
+
+/// Deep-merges the TOML file `from` into `to`, so keys only this machine has survive, above all
+/// the `[projects]` table that never travels. A local file that doesn't parse is replaced.
+pub fn merge_file(from: str, to: str) needs { std.sys.Fs } fails { ccsync.Fault } {
+    let incoming = ccsync.tomldoc.parse(ccsync.disk.read_text(from)?, from)?
+    let mine = ccsync.tomldoc.parse(ccsync.disk.read_text(to)?, to) catch {
+        ccsync.Fault { .. } => ccsync.json.object()
+    }
+    mine.merge(incoming)
+    ccsync.disk.put(to, std.bytes.of_str(ccsync.tomldoc.pretty(mine)))?
+}
+
+/// Files whose content can make the tool run something.
+priv fn executable_configs(t: Tool) -> Vec<str> {
+    match t {
+        .Codex => ["config.toml", "hooks.json"],
+        .Copilot => ["settings.json", "mcp-config.json", "lsp-config.json"],
+    }
+}
+
+priv fn parse_doc(path: str) -> ccsync.json.Json needs { std.sys.Fs } fails { ccsync.Fault } {
+    let source = ccsync.disk.read_text(path)?
+    if path.ends_with(".toml") { ccsync.tomldoc.parse(source, path)? } else { ccsync.json.parse(source, path)? }
+}
+
+priv fn plain(v: ccsync.json.Json) -> str { if v.tag == .Str { v.text.clone() } else { v.compact() } }
+
+priv fn joined(v: ccsync.json.Json) -> str {
+    if v.tag != .List { return plain(v) }
+    let parts: Vec<str> = []
+    for x in v.items { parts.push(plain(x)) }
+    std.text.join(parts, " ")
+}
+
+/// Every command in a hooks, MCP or LSP document: a `command` (a string or an argument list) with
+/// its `args`, and the scripts of hook entries.
+priv fn collect(v: ccsync.json.Json, rel: str, mut out: Set<str>) {
+    if v.get("command") is .Some(cmd) && (cmd.tag == .Str || cmd.tag == .List) {
+        let line = joined(cmd)
+        if v.get("args") is .Some(args) {
+            for a in args.items { line = "$line ${plain(a)}" }
+        }
+        let _ = out.insert("$rel: $line")
+    }
+    for shell in ["bash", "powershell"] {
+        if v.get_str(shell) is .Some(script) { let _ = out.insert("$rel: $shell: $script") }
+    }
+    for m in v.members { collect(m.value, rel, mut out) }
+    for x in v.items { collect(x, rel, mut out) }
+}
+
+/// The settings that loosen what Codex may do without asking.
+priv fn policies(v: ccsync.json.Json, at: str, mut out: Set<str>) {
+    for key in ["approval_policy", "sandbox_mode"] {
+        if v.get(key) is .Some(x) { let _ = out.insert("config.toml: $at$key = ${x.compact()}") }
+    }
+}
+
+/// Everything in a config file that runs code, or widens what may run.
+pub fn executables_in(t: Tool, rel: str, doc: ccsync.json.Json) -> Set<str> {
+    let out: Set<str> = Set.new()
+    if t == .Codex && rel == "config.toml" {
+        if doc.get("notify") is .Some(cmd) { let _ = out.insert("$rel: notify = ${joined(cmd)}") }
+        if doc.get("mcp_servers") is .Some(servers) { collect(servers, rel, mut out) }
+        policies(doc, "", mut out)
+        if doc.get("profiles") is .Some(ps) {
+            for m in ps.members { policies(m.value, "profiles.${m.key}.", mut out) }
+        }
+        if doc.get("shell_environment_policy") is .Some(policy) && policy.get("set") is .Some(vars) {
+            for m in vars.members { let _ = out.insert("$rel: env ${m.key}=${plain(m.value)}") }
+        }
+    } else if t == .Copilot && rel == "settings.json" {
+        if doc.get("hooks") is .Some(hooks) { collect(hooks, rel, mut out) }
+    } else {
+        collect(doc, rel, mut out)
+    }
+    out
+}
+
+/// The rules of a Codex exec-policy file, without blanks and comments.
+priv fn rules(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let source = ccsync.disk.read_text(path) catch { ccsync.Fault { .. } => return out }
+    for raw in source.lines() {
+        let line = raw.trim()
+        if !line.is_empty() && !line.starts_with("#") { out.push(line) }
+    }
+    out
+}
+
+/// What restoring the staged tree `src` into `home` would newly let run. Merged files are compared
+/// after a simulated merge, copied ones as they will land; under Copilot's `hooks/` any new or
+/// changed file counts, since hook scripts are code.
+pub fn new_executables(t: Tool, src: str, home: str, overwrite: bool) -> Vec<str> needs { std.sys.Fs } fails { ccsync.Fault } {
+    let out: Vec<str> = []
+    for rel in executable_configs(t) {
+        let from = std.path.join(src, rel)
+        if !ccsync.disk.exists(from) { continue }
+        let landed = parse_doc(from) catch {
+            // It could hold anything, and the tool's own parser may be more lenient than ours.
+            ccsync.Fault { .. } => {
+                out.push("${t.label()} $rel: could not be parsed, so what it runs is unknown")
+                continue
+            }
+        }
+        let before: Set<str> = Set.new()
+        match (try parse_doc(std.path.join(home, rel))) {
+            .Ok(local) => {
+                before = executables_in(t, rel, local)
+                if !overwrite {
+                    let merged = local.clone()
+                    merged.merge(landed)
+                    landed = merged
+                }
+            }
+            .Err(_) => {}
+        }
+        for line in executables_in(t, rel, landed).items_view() {
+            if !before.contains(line) { out.push("${t.label()} $line") }
+        }
+    }
+    for n in ccsync.disk.walk(src)? {
+        if !(n.kind is .File) { continue }
+        let from = std.path.join(src, n.rel)
+        let local = std.path.join(home, n.rel)
+        if t == .Codex && n.rel.starts_with("rules/") {
+            let known = rules(local)
+            for line in rules(from) {
+                if !known.contains(line) { out.push("${t.label()} ${n.rel}: $line") }
+            }
+        } else if t == .Copilot && n.rel.starts_with("hooks/") {
+            let bytes = ccsync.disk.read(from)?
+            let same = match (try ccsync.disk.read(local)) {
+                .Ok(mine) => mine == bytes,
+                .Err(_) => false,
+            }
+            if !same { out.push("${t.label()} ${n.rel}: new or changed hook file") }
+        }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// Copies the files of `home` that applying `src` would replace to `backup`, and says whether
+/// there were any. A whole home would be too much: it holds long histories and live databases.
+pub fn backup_replaced(src: str, home: str, backup: str) -> bool needs { std.sys.Fs } fails { ccsync.Fault } {
+    let any = false
+    for n in ccsync.disk.walk(src)? {
+        let mine = std.path.join(home, n.rel)
+        // Only regular files: nothing is written through a link.
+        if !(n.kind is .File) || !(ccsync.disk.kind_at(mine) is .Some(.File)) { continue }
+        ccsync.disk.copy_file(mine, std.path.join(backup, n.rel))?
+        any = true
+    }
+    any
+}

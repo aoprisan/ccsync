@@ -1,0 +1,112 @@
+/// Encrypted archives: a snapshot as a gzipped tarball, sealed with a passphrase. Transcripts can
+/// hold anything, so there is no unencrypted form.
+namespace ccsync.archive
+
+/// The passphrase, from `CCSYNC_PASSPHRASE`: scripts and the background service have no terminal.
+pub fn passphrase() -> str needs { std.sys.Env } fails { ccsync.Fault } {
+    std.sys.Env.var_non_empty("CCSYNC_PASSPHRASE") ?? {
+        fail ccsync.fault("set CCSYNC_PASSPHRASE to a passphrase to encrypt/decrypt the archive")
+    }
+}
+
+/// Links in a snapshot are refused everywhere, so its tarball holds only files and directories.
+priv fn options() -> tar.Options {
+    let o = tar.Options.extract()
+    // `Readme` and `README` are two files here.
+    o.fold_ascii_case = false
+    o
+}
+
+/// Packs the staged snapshot into `out`, which is replaced only once the archive is complete: it
+/// may be the only backup there is.
+pub fn create(staging: str, out: str, pass: str) needs { std.sys.Fs, std.sys.Random } fails { ccsync.Fault } {
+    let packed = pack(staging)?
+    let sealed = ccsync.age.seal(std.compress.gzip.compress(packed), pass)?
+    ccsync.disk.make_parent(out)?
+    std.sys.Fs.write(out, sealed) catch { std.sys.IoError { kind, .. } => fail ccsync.disk.io_fault("writing archive", out, kind) }
+}
+
+pub fn pack(staging: str) -> Vec<u8> needs { std.sys.Fs } fails { ccsync.Fault } {
+    let names: Vec<str> = [ccsync.manifest.NAME.clone()]
+    for n in ccsync.disk.walk(std.path.join(staging, "data"))? {
+        if n.kind is .File { names.push("data/${n.rel}") }
+    }
+    let raw: Vec<u8> = []
+    let w = tar.Writer.with_options(options())
+    try {
+        w.write_entry(tar.Header.dir("data/"), [], mut raw)?
+        for name in names {
+            let path = std.path.join(staging, name)
+            let bytes = ccsync.disk.read(path)?
+            let st = std.sys.Fs.stat(path)?
+            let h = tar.Header.file(name, bytes.len())
+            h.mode = st.mode.to_u32() & 511
+            h.mtime = st.modified.ns / 1_000_000_000
+            w.write_entry(h, bytes, mut raw)?
+        }
+        tar.Writer.finish(move w, mut raw)?
+    } catch {
+        ccsync.Fault { msg, .. } => fail ccsync.fault(msg)
+        std.sys.IoError { kind, .. } => fail ccsync.fault("packing the snapshot: ${kind.message()}")
+        _ => fail ccsync.fault("packing the snapshot: a file's name can't be stored")
+    }
+    raw
+}
+
+/// Unpacks an archive as the staged snapshot. A bad one leaves the current snapshot alone.
+pub fn extract(path: str, staging: str, pass: str) needs { std.sys.Fs, std.sys.Process } fails { ccsync.Fault } {
+    let zipped = ccsync.age.open(ccsync.disk.read(path)?, pass)?
+    let raw = std.compress.gzip.decompress(zipped, 1u64 << 40) catch { _ => fail ccsync.fault("the archive's contents are damaged") }
+    let fresh = ccsync.snapshot.open_incoming(staging)?
+    try {
+        unpack(raw, fresh)?
+        // An empty snapshot still has a `data/`.
+        ccsync.disk.make_dir(std.path.join(fresh, "data"))?
+        // Marked before the swap: staging must never hold an import that push would accept.
+        ccsync.disk.put(ccsync.paths.pulled_marker(fresh), std.bytes.of_str("archive $path"))?
+    } catch { e => { ccsync.snapshot.discard(fresh); fail e } }
+    ccsync.snapshot.install(fresh, staging)?
+}
+
+/// Writes a tarball's files below `dest`. Refuses any path that could leave it, and links.
+pub fn unpack(raw: [u8], dest: str) needs { std.sys.Fs } fails { ccsync.Fault } {
+    let r = tar.Reader.with_options(options())
+    r.push(raw)
+    r.finish()
+    let to = ""
+    let mode: u32 = 0
+    let body = std.bytes.Bytes.new()
+    while true {
+        let step = r.next() catch { e => fail ccsync.fault("unsafe or damaged archive: $e") }
+        match step {
+            .Entry { header } => {
+                let name = ccsync.config.trim_slash(header.path)
+                let known = header.kind is .Regular || header.kind is .Directory
+                if !known || !ccsync.disk.is_plain(name) {
+                    fail ccsync.fault("refusing unsafe archive entry ${ccsync.restore.visible(header.path)} (${header.kind})")
+                }
+                to = std.path.join(dest, name)
+                body = std.bytes.Bytes.new()
+                if header.kind is .Directory {
+                    ccsync.disk.make_dir(to)?
+                    to = ""
+                } else {
+                    // Always writable by its owner, never set-id.
+                    mode = (header.mode & 511) | 384
+                }
+            }
+            .Data { at, len } => { body.push_bytes(r.buffer()[at..at + len]) }
+            .EntryEnd => {
+                if to.is_empty() { continue }
+                ccsync.disk.make_parent(to)?
+                try {
+                    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(to), .CreateNew, mode)?
+                    defer std.sys.Fs.close_quiet(move fd)
+                    std.sys.Fs.write_all(fd, body)?
+                } catch { std.sys.IoError { kind, .. } => fail ccsync.disk.io_fault("writing", to, kind) }
+            }
+            .End => return
+            .NeedMore => fail ccsync.fault("the archive ends too early")
+        }
+    }
+}
