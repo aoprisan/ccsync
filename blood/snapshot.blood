@@ -177,7 +177,8 @@ priv fn stage(mut m: ccsync.manifest.Manifest, data: Option<str>, rel: str, byte
 priv fn project_roots(p: ccsync.paths.Places) -> Vec<ccsync.manifest.ProjectRoot> needs { std.sys.Fs } fails { ccsync.Fault } {
     let out: Vec<ccsync.manifest.ProjectRoot> = []
     let projects = std.path.join(p.claude, "projects")
-    if !ccsync.disk.is_dir(projects) { return out }
+    // Sessions behind a symlinked `projects` aren't captured, so they need no roots.
+    if !(ccsync.disk.kind_at(projects) is .Some(.Dir)) { return out }
     let known = known_projects(p.claude_json)
     for e in ccsync.disk.list(projects)? {
         if !(e.kind is .Dir) { continue }

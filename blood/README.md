@@ -20,7 +20,6 @@ Not ported:
 
 It differs from the Rust version on purpose in a few places:
 
-- An include entry that is itself a symlink is skipped and reported, like any other link.
 - A failed snapshot leaves the previous one in staging.
 - `init` and `push` edit the config in place, keeping comments and keys they don't know.
 - `restore` refuses a snapshot whose `settings.json` doesn't parse, since its commands can't be vetted.
