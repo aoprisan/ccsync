@@ -1,0 +1,212 @@
+/// Path remapping. Session directories are named after the source machine's absolute paths and
+/// transcripts embed them, so restoring onto another home rewrites both. Works on a copy of the
+/// staged tree, never on staging itself.
+namespace ccsync.remap
+
+/// Any path at or below `from` moves to `to`.
+@derive(Eq, Show)
+pub struct Mapping {
+    pub from: str
+    pub to: str
+}
+
+/// `source_home -> home` plus the config's pairs, longest prefix first so the most specific wins.
+pub fn mappings(m: ccsync.manifest.Manifest, home: str, explicit: Vec<Mapping>) -> Vec<Mapping> {
+    let out: Vec<Mapping> = []
+    if m.source_home != home && !m.source_home.is_empty() {
+        out.push(Mapping { from: m.source_home.clone(), to: home.clone() })
+    }
+    for e in explicit { out.push(e.clone()) }
+    longest_first(mut out)
+    out
+}
+
+priv fn longest_first(mut ms: Vec<Mapping>) { ms.sort_by { a, b => b.from.len().cmp(a.from.len()) } }
+
+/// The path after the first mapping that covers it, or `.None`.
+pub fn path(s: str, ms: Vec<Mapping>) -> Option<str> {
+    for m in ms {
+        if s == m.from { return .Some(m.to.clone()) }
+        if s.starts_with("${m.from}/") { return .Some("${m.to}${s[m.from.len()..]}") }
+    }
+    .None
+}
+
+/// Rewrites the transcripts under `data/projects`, then renames the encoded directories.
+pub fn apply(data: str, ms: Vec<Mapping>, m: ccsync.manifest.Manifest) needs { std.sys.Fs } fails { ccsync.Fault } {
+    let projects = std.path.join(data, "projects")
+    if ms.is_empty() || !ccsync.disk.is_dir(projects) { return }
+    let encoded = encoded_mappings(ms, m.project_roots, m.source_home_siblings)
+    for node in ccsync.disk.walk(projects)? {
+        if node.kind is .File && node.rel.ends_with(".jsonl") {
+            rewrite_file(std.path.join(projects, node.rel), ms, encoded)?
+        }
+    }
+
+    // Every renamed directory is parked first, so a chain (`a` to `b` while `b` moves to `c`)
+    // can't merge into a target that is itself about to move.
+    let parked: Vec<Mapping> = []
+    for entry in ccsync.disk.list(projects)? {
+        if !(entry.kind is .Dir) { continue }
+        let to = new_name(entry.name, ms, encoded, m.project_roots)
+        if to == entry.name { continue }
+        let aside = std.path.join(projects, ".ccsync-remap-${parked.len()}")
+        ccsync.disk.rename(std.path.join(projects, entry.name), aside)?
+        parked.push(Mapping { from: aside, to: std.path.join(projects, to) })
+    }
+    for p in parked {
+        if ccsync.disk.exists(p.to) {
+            merge_dir(p.from, p.to)?
+        } else {
+            ccsync.disk.rename(p.from, p.to)?
+        }
+    }
+}
+
+/// What the session directory `name` is called on this machine.
+pub fn new_name(name: str, raw: Vec<Mapping>, encoded: Vec<Mapping>, roots: Vec<ccsync.manifest.ProjectRoot>) -> str {
+    let naive = ccsync.paths.decode_naive(name)
+    let decoded = naive.clone()
+    for r in roots {
+        if r.encoded == name {
+            decoded = r.decoded_path.clone()
+            break
+        }
+    }
+    if decoded == naive {
+        // Unresolved: the naive decode can't tell `/Users/alice-2/x` from `/Users/alice/2/x`.
+        // Match the encoded form, as transcript contents are, so known siblings win.
+        for m in encoded {
+            if name.starts_with(m.from) {
+                let rest = name[m.from.len()..]
+                if rest.is_empty() || rest.starts_with("-") { return "${m.to}$rest" }
+            }
+        }
+        return name.clone()
+    }
+    match path(decoded, raw) {
+        .Some(moved) => ccsync.paths.encode_path(moved),
+        .None => name.clone(),
+    }
+}
+
+/// The dash-encoded counterpart of `ms`. Every source path known to exist gets a whole-path entry
+/// of its own, an identity one if no mapping covers it, which shields it from a shorter prefix
+/// that its encoding happens to extend.
+pub fn encoded_mappings(ms: Vec<Mapping>, roots: Vec<ccsync.manifest.ProjectRoot>, siblings: Vec<str>) -> Vec<Mapping> {
+    let out: Vec<Mapping> = []
+    for r in roots {
+        if ccsync.paths.decode_naive(r.encoded) == r.decoded_path { continue }
+        out.push(Mapping {
+            from: ccsync.paths.encode_path(r.decoded_path),
+            to: ccsync.paths.encode_path(path(r.decoded_path, ms) ?? r.decoded_path.clone()),
+        })
+    }
+    for s in siblings {
+        out.push(Mapping {
+            from: ccsync.paths.encode_prefix(s),
+            to: ccsync.paths.encode_prefix(path(s, ms) ?? s.clone()),
+        })
+    }
+    for m in ms {
+        out.push(Mapping { from: ccsync.paths.encode_prefix(m.from), to: ccsync.paths.encode_prefix(m.to) })
+    }
+    // Stable, so of two equal encodings the known path stays ahead of the bare mapping.
+    longest_first(mut out)
+    out
+}
+
+priv fn rewrite_file(file: str, raw: Vec<Mapping>, encoded: Vec<Mapping>) needs { std.sys.Fs } fails { ccsync.Fault } {
+    let text = ccsync.disk.read_text(file)?
+    let changed = false
+    if replace_bounded(text, raw, raw_ends) is .Some(t) {
+        text = t
+        changed = true
+    }
+    if replace_bounded(text, encoded, encoded_ends) is .Some(t) {
+        text = t
+        changed = true
+    }
+    if changed { ccsync.disk.put(file, std.bytes.of_str(text))? }
+}
+
+/// What may follow a raw path prefix: `/Users/alice` must leave `/Users/alice2` alone.
+pub fn raw_ends(c: u32) -> bool { c == '/' || c == '\\' || c == '"' || c == '\'' || is_space(c) }
+
+/// What may follow an encoded one, where the dash is the separator.
+pub fn encoded_ends(c: u32) -> bool { c == '-' || c == '"' || c == '\'' || is_space(c) }
+
+priv fn is_space(c: u32) -> bool { std.text.Char.check(c) is .Some(ch) && std.text.is_whitespace(ch) }
+
+/// A match right after one of these starts in the middle of a path component.
+priv fn in_component(c: u32) -> bool {
+    c == '_' || c == '.' || (std.text.Char.check(c) is .Some(ch) && std.text.is_alphanumeric(ch))
+}
+
+/// Replaces every occurrence of a mapping's `from` that starts and ends at a path boundary, in
+/// one pass: the first mapping in order wins, and replaced text is never scanned again. `.None`
+/// when nothing matched.
+pub fn replace_bounded(text: str, ms: Vec<Mapping>, ends: u32 -> bool) -> Option<str> {
+    let src = std.bytes.of_str(text)
+    let froms: Vec<Vec<u8>> = []
+    // Transcripts run to many megabytes and a mapping starts with one of very few bytes, so
+    // look at the mappings only where one could start.
+    let starts: [bool; 256] = [false; 256]
+    for m in ms {
+        froms.push(std.bytes.of_str(m.from))
+        if !m.from.is_empty() { starts[m.from.byte(0).to_u64()] = true }
+    }
+    let out = std.bytes.Bytes.new()
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < src.len() {
+        if !starts[src[i].to_u64()] || (i > 0 && in_component(char_before(src, i))) {
+            i += 1
+            continue
+        }
+        let hit: Option<u64> = .None
+        for k in 0..froms.len() {
+            let n = froms[k].len()
+            if n == 0 || n > src.len() - i || !src.view_of()[i..i + n].eq(froms[k]) { continue }
+            if i + n == src.len() || ends(char_at(src, i + n)) {
+                hit = .Some(k)
+                break
+            }
+        }
+        if hit is .Some(k) {
+            out.push_bytes(src.view_of()[last..i])
+            out.push_str(ms[k].to)
+            i += froms[k].len()
+            last = i
+        } else {
+            i += 1
+        }
+    }
+    if last == 0 { return .None }
+    out.push_bytes(src.view_of()[last..])
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+/// The scalar starting at `i` of valid UTF-8.
+priv fn char_at(src: [u8], i: u64) -> u32 {
+    let b = src[i].to_u32()
+    if b < 128 { return b }
+    let extra: u64 = if b >= 240 { 3 } else if b >= 224 { 2 } else { 1 }
+    let c: u32 = if b >= 240 { b & 7 } else if b >= 224 { b & 15 } else { b & 31 }
+    for k in 1..=extra { c = (c << 6) | (src[i + k].to_u32() & 63) }
+    c
+}
+
+priv fn char_before(src: [u8], i: u64) -> u32 {
+    let at = i - 1
+    while at > 0 && (src[at] & 192) == 128 { at -= 1 }
+    char_at(src, at)
+}
+
+/// Moves the files of `from` into the existing `to`.
+priv fn merge_dir(from: str, to: str) needs { std.sys.Fs } fails { ccsync.Fault } {
+    for node in ccsync.disk.walk(from)? {
+        if node.kind is .File { ccsync.disk.copy_file(std.path.join(from, node.rel), std.path.join(to, node.rel))? }
+    }
+    ccsync.disk.remove_tree(from)?
+}

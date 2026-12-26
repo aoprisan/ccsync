@@ -1,0 +1,191 @@
+/// Pure rules: encoding, remapping, redaction, merging, config.
+namespace ccsync
+
+priv fn key() -> str { "sk-${"a1B2".repeat(8)}" }
+
+test "encoding maps every special character to a dash" {
+    assert ccsync.paths.encode_path("/Users/alice/my_app.v2") == "-Users-alice-my-app-v2"
+    // One dash per UTF-16 unit: é is one, an emoji two.
+    assert ccsync.paths.encode_path("/é") == "--"
+    assert ccsync.paths.encode_path("/😀") == "---"
+}
+
+test "long names are cut and hashed" {
+    let long = "/${"x".repeat(250)}"
+    let name = ccsync.paths.encode_path(long)
+    assert name.starts_with("-${"x".repeat(199)}-")
+    assert name.len() > 201
+    assert name != ccsync.paths.encode_path("${long}y")
+    assert ccsync.paths.encode_path("/${"x".repeat(199)}").len() == 200
+}
+
+priv fn swap(ms: Vec<ccsync.remap.Mapping>, s: str) -> Option<str> { ccsync.remap.replace_bounded(s, ms, ccsync.remap.raw_ends) }
+
+test "raw replacement stops at path boundaries" {
+    let ms: Vec<ccsync.remap.Mapping> = [ccsync.remap.Mapping { from: "/Users/alice", to: "/home/bob" }]
+    assert swap(ms, "\"/Users/alice/x\" /Users/alice") == .Some("\"/home/bob/x\" /home/bob")
+    assert swap(ms, "/Users/alice2 /Users/alice-2 /Users/alice.old") is .None
+    assert swap(ms, "/mnt/Users/alice/x x/Users/alice") is .None
+    assert swap(ms, "é /Users/alice\u{2003}ü") == .Some("é /home/bob\u{2003}ü")
+}
+
+test "a path is mapped once, by its longest prefix" {
+    let m = ccsync.manifest.Manifest {
+        manifest_version: 1,
+        ccsync_version: "",
+        source_host: "",
+        source_home: "/a",
+        created_at: "",
+        files: [],
+        project_roots: [],
+    }
+    let ms = ccsync.remap.mappings(m, "/a/b", [ccsync.remap.Mapping { from: "/a/work", to: "/w" }])
+    assert ccsync.remap.replace_bounded("/a/work/x /a/y", ms, ccsync.remap.raw_ends) == .Some("/w/x /a/b/y")
+    assert ccsync.remap.path("/a/work", ms) == .Some("/w")
+    assert ccsync.remap.path("/ab", ms) is .None
+}
+
+test "known siblings are shielded from the home mapping" {
+    let ms: Vec<ccsync.remap.Mapping> = [ccsync.remap.Mapping { from: "/Users/alice", to: "/home/bob" }]
+    let enc = ccsync.remap.encoded_mappings(ms, [], ["/Users/alice-2"])
+    assert ccsync.remap.new_name("-Users-alice-2-app", ms, enc, []) == "-Users-alice-2-app"
+    assert ccsync.remap.new_name("-Users-alice-app", ms, enc, []) == "-home-bob-app"
+    let text = "projects/-Users-alice-2-app projects/-Users-alice-app"
+    assert ccsync.remap.replace_bounded(text, enc, ccsync.remap.encoded_ends) == .Some("projects/-Users-alice-2-app projects/-home-bob-app")
+}
+
+test "a resolved root decides the new directory name" {
+    let ms: Vec<ccsync.remap.Mapping> = [ccsync.remap.Mapping { from: "/u/a", to: "/h/b" }]
+    let roots: Vec<ccsync.manifest.ProjectRoot> = [ccsync.manifest.ProjectRoot { encoded: "-u-a-my-app", decoded_path: "/u/a/my-app" }]
+    assert ccsync.remap.new_name("-u-a-my-app", ms, ccsync.remap.encoded_mappings(ms, roots, []), roots) == "-h-b-my-app"
+}
+
+test "secrets are found, hinted and redacted" {
+    let s = ccsync.redact.Scanner.new()?
+    for text in [
+        key(),
+        "ghp_${"a".repeat(24)}",
+        "AKIA${"A".repeat(16)}",
+        "xoxb-${"1".repeat(12)}",
+        "AIza${"a".repeat(35)}",
+        "-----BEGIN PRIVATE KEY-----",
+        "eyJ${"a".repeat(9)}.eyJ${"b".repeat(9)}.${"c".repeat(9)}",
+        "\\\"api_key\\\": \\\"${"z".repeat(24)}\\\"",
+    ] {
+        let hint = s.scan("before $text after") ?? ""
+        assert hint.starts_with("matched pattern near")
+        assert !hint.contains(text)
+        let r = s.redact("before $text after") ?? { fail fault("not redacted: $text") }
+        assert r.spans == 1
+        assert !r.text.contains(text)
+        assert r.text.starts_with("before ")
+    }
+    assert s.scan("a normal line about tokens and secret santa") is .None
+    assert s.redact("nothing here") is .None
+}
+
+test "overlapping secrets become one marker" {
+    let s = ccsync.redact.Scanner.new()?
+    let r = s.redact("token=${key()} and ${key()}") ?? { fail fault("not redacted") }
+    assert r.text == "[REDACTED:ccsync] and [REDACTED:ccsync]"
+    assert r.spans == 2
+}
+
+test "dotenv files and config extensions are scanned" {
+    for name in [".env", "a/.env.local", "x.JSON", "a.md", "b.yml"] { assert ccsync.redact.is_scanned(name) }
+    for name in ["a.sh", "json", ".md", "s.jsonl"] { assert !ccsync.redact.is_scanned(name) }
+    assert ccsync.redact.is_transcript("p/s.JSONL")
+}
+
+test "json merge unions scalar lists and replaces the rest" {
+    let mine = ccsync.json.parse("{\"a\":{\"x\":1},\"l\":[1,\"a\"],\"o\":[{\"k\":1}]}", "t")?
+    mine.merge(ccsync.json.parse("{\"a\":{\"y\":2.50},\"l\":[\"b\",1],\"o\":[{\"k\":2}],\"z\":null}", "t")?)
+    assert mine.compact() == "{\"a\":{\"x\":1,\"y\":2.50},\"l\":[1,\"a\",\"b\"],\"o\":[{\"k\":2}],\"z\":null}"
+}
+
+test "merging a document into itself changes nothing" {
+    verify.property(verify.TrialOptions { seed: 7, trials: 200 }) { mut t =>
+        let a = random_json(mut t, 3)
+        let b = a.clone()
+        b.merge(a)
+        // Lists of scalars are sets to a merge, so only repeats could differ, and none are drawn.
+        let again = ccsync.json.parse(a.pretty(), "t") catch { Fault { .. } => return false }
+        b == a && again == a
+    }
+}
+
+priv fn random_json(mut t: std.Tape, depth: u64) -> ccsync.json.Json {
+    let pick = t.uint_span(0, if depth == 0 { 2 } else { 4 })
+    if pick == 0 { return ccsync.json.literal("${t.uint_span(0, 1000)}") }
+    if pick == 1 { return ccsync.json.string("é\"\\\n\u{1}${t.uint_span(0, 9)}") }
+    if pick == 2 { return ccsync.json.null() }
+    if pick == 3 {
+        let items: Vec<ccsync.json.Json> = []
+        for i in 0..t.uint_span(0, 4) { items.push(ccsync.json.string("item $i")) }
+        return ccsync.json.list(move items)
+    }
+    let out = ccsync.json.object()
+    for _ in 0..t.uint_span(0, 4) { out.set("k${t.uint_span(0, 20)}", random_json(mut t, depth - 1)) }
+    out
+}
+
+test "config defaults fill what a file leaves out" {
+    let c = ccsync.config.parse("remote = \"r\"\n[service]\nenabled = true\n", "my host!")?
+    assert c.remote == .Some("r")
+    assert c.machine == "my-host-"
+    assert c.include.contains("skills")
+    assert c.exclude.contains(".credentials.json")
+    assert c.include_sessions && c.confirm_hooks && c.profiles_sync
+    assert c.is_excluded("plugins/cache/x") && !c.is_excluded("plugins/cached")
+}
+
+test "machine overrides fold in on their machine only" {
+    let text = "[remap]\n\"/a\" = \"/b\"\n[machines.lap]\ninclude_extra = [\"x\"]\nexclude_extra = [\"projects\"]\nremap = { \"/a\" = \"/c\" }\n"
+    let lap = ccsync.config.parse(text, "lap")?
+    assert lap.include.contains("x") && lap.is_excluded("projects/p")
+    assert lap.remap == [ccsync.remap.Mapping { from: "/a", to: "/c" }]
+    assert !ccsync.config.parse(text, "desk")?.include.contains("x")
+}
+
+test "a config value of the wrong type is an error, not a default" {
+    for text in ["exclude = \"projects\"", "confirm_hooks = \"no\"", "transcript_secrets = \"off\"", "include = [1]", "remap = 3", "x = "] {
+        assert (try ccsync.config.parse(text, "h")).is_err()
+    }
+}
+
+test "setting a key keeps comments and unknown keys" {
+    let old = "# mine\ninclude = [\"skills\"] # only these\nfuture = 1\n\n[service]\nenabled = true\n"
+    let new = ccsync.config.with_key(old, "remote", "git@host:me/it.git")?
+    assert new.contains("# mine\ninclude = [\"skills\"] # only these\nfuture = 1\n")
+    let c = ccsync.config.parse(new, "h")?
+    assert c.remote == .Some("git@host:me/it.git")
+    assert ccsync.config.with_key(new, "remote", "b")?.contains("remote = \"b\"")
+}
+
+test "machine ids are safe directory names" {
+    assert ccsync.config.sanitize_id("../up/x") == "-up-x"
+    assert ccsync.config.sanitize_id("..") == "default"
+}
+
+test "only plain relative paths are accepted" {
+    for good in ["a", "a/b.c", ".x/..y"] { assert ccsync.disk.is_plain(good) }
+    for bad in ["", "/a", "a/../b", "./a", "a//b", "a/", "a\\b"] { assert !ccsync.disk.is_plain(bad) }
+    assert ccsync.git.is_hash("0aF3") && !ccsync.git.is_hash("") && !ccsync.git.is_hash("HEAD~1")
+}
+
+test "every kind of command in settings is listed" {
+    let s = ccsync.json.parse("{\"hooks\":{\"Stop\":[{\"hooks\":[{\"command\":\"a\"}]}]},\"statusLine\":{\"command\":\"b\"},\"apiKeyHelper\":\"c\",\"env\":{\"N\":1}}", "t")?
+    let cmds = ccsync.restore.commands_in(s)
+    for want in ["a", "statusLine: b", "apiKeyHelper: c", "env: N=1"] { assert cmds.contains(want) }
+    assert cmds.len() == 4
+}
+
+test "a command cannot hide behind terminal escapes" {
+    assert ccsync.restore.visible("rm\u{1b}[2K\rls\u{202e}é") == "rm\\u{1b}[2K\\u{d}ls\\u{202e}é"
+}
+
+test "sizes" {
+    assert human_size(512) == "512 B"
+    assert human_size(2048) == "2.0 KiB"
+    assert human_size(5 * 1024 * 1024) == "5.0 MiB"
+}

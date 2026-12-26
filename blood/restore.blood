@@ -1,0 +1,286 @@
+/// Applying a staged snapshot to this machine. Nothing is written until the snapshot has passed
+/// its integrity check and every new command it brings has been approved; the existing
+/// `~/.claude` is then backed up beside itself, so a restore can always be undone.
+namespace ccsync.restore
+
+pub struct Options {
+    pub dry_run: bool = false
+    pub remap: bool = true
+    /// Replace JSON files instead of deep-merging into them.
+    pub overwrite: bool = false
+    /// Accept commands the snapshot adds without asking.
+    pub yes: bool = false
+    /// Top-level components to restore; empty for all.
+    pub only: Vec<str> = []
+}
+
+pub struct Report {
+    pub backup: Option<str> = .None
+    pub claude_json_backup: Option<str> = .None
+    /// Snapshot paths applied (with `dry_run`, that would be).
+    pub files: Vec<str> = []
+    pub mappings: Vec<ccsync.remap.Mapping> = []
+    pub mcp_servers: u64 = 0
+}
+
+priv fn Options.wants(o: Options, component: str) -> bool {
+    if o.only.is_empty() { return true }
+    for c in o.only {
+        if ccsync.config.trim_slash(c) == component { return true }
+    }
+    false
+}
+
+pub fn run(p: ccsync.paths.Places, c: ccsync.config.Config, staging: str, o: Options) -> Report needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { ccsync.Fault } {
+    ccsync.snapshot.require_staged(staging)?
+    let m = ccsync.manifest.read(staging)?
+    let data = std.path.join(staging, "data")
+    verify(data, m)?
+
+    let r = Report {}
+    if o.remap { r.mappings = ccsync.remap.mappings(m, p.home, c.remap) }
+
+    // Read both sides of the MCP merge up front: a broken file must stop the restore before it
+    // has changed anything.
+    let servers: Option<ccsync.json.Json> = .None
+    let root = ccsync.json.object()
+    let staged_mcp = std.path.join(data, ccsync.mcp.FILE)
+    if c.include_mcp_servers && o.wants(ccsync.mcp.FILE) && ccsync.disk.exists(staged_mcp) {
+        let doc = ccsync.json.parse(ccsync.disk.read_text(staged_mcp)?, ccsync.mcp.FILE)?
+        root = ccsync.mcp.read_root(p.claude_json)?
+        r.mcp_servers = ccsync.mcp.count(doc)
+        servers = .Some(doc)
+    }
+
+    if !o.dry_run && c.confirm_hooks && !o.yes {
+        let commands: Vec<str> = []
+        if o.wants("settings.json") { commands = new_settings_commands(data, p.claude)? }
+        if servers is .Some(doc) {
+            commands.append_move(ccsync.mcp.new_commands(root, doc, r.mappings, o.overwrite))
+        }
+        if commands.len() > 0 { confirm(commands)? }
+    }
+
+    if !o.dry_run && ccsync.disk.is_dir(p.claude) {
+        let to = backup_path(p.claude)
+        ccsync.disk.copy_tree(p.claude, to)?
+        r.backup = .Some(to)
+    }
+
+    if o.dry_run || r.mappings.is_empty() {
+        r.files = apply(data, p, c, o)?
+    } else {
+        // Remap a copy, so the staged snapshot stays as pulled and can be restored again.
+        let set = ccsync.snapshot.beside(staging, ".ccsync-apply")?
+        let done = try {
+            ccsync.disk.copy_tree(data, set)?
+            ccsync.remap.apply(set, r.mappings, m)?
+            apply(set, p, c, o)?
+        }
+        ccsync.snapshot.discard(set)
+        r.files = done?
+    }
+
+    if !o.dry_run && servers is .Some(doc) {
+        if ccsync.disk.exists(p.claude_json) {
+            // Outside `~/.claude`, so the backup above doesn't cover it.
+            let to = backup_path(p.claude_json)
+            ccsync.disk.copy_file(p.claude_json, to)?
+            r.claude_json_backup = .Some(to)
+        }
+        ccsync.mcp.merge(mut root, doc, r.mappings, o.overwrite)
+        ccsync.disk.replace(p.claude_json, std.bytes.of_str(root.pretty()))?
+    }
+    r
+}
+
+/// Checks the staged tree against its manifest: every file listed with a matching hash, every
+/// listed file present, every path a plain relative one, and no symlinks.
+pub fn verify(data: str, m: ccsync.manifest.Manifest) needs { std.sys.Fs } fails { ccsync.Fault } {
+    let expected: Map<str, str> = Map.new()
+    for f in m.files {
+        if !ccsync.disk.is_plain(f.rel_path) { fail ccsync.integrity_fault("unsafe path ${f.rel_path}") }
+        let _ = expected.put(f.rel_path.clone(), f.sha256.clone())
+    }
+    let seen: u64 = 0
+    for n in ccsync.disk.walk(data)? {
+        if n.kind is .Dir { continue }
+        if !(n.kind is .File) { fail ccsync.integrity_fault("${n.rel} is not a regular file") }
+        let .Some(want) = expected.lookup(n.rel) else {
+            fail ccsync.integrity_fault("${n.rel} is not listed in the manifest")
+        }
+        if ccsync.disk.sha256_hex(ccsync.disk.read(std.path.join(data, n.rel))?) != want {
+            fail ccsync.integrity_fault("${n.rel} does not match its recorded sha256")
+        }
+        seen += 1
+    }
+    if seen == expected.len() { return }
+    for f in m.files {
+        if ccsync.disk.kind_at(std.path.join(data, f.rel_path)) is .None {
+            fail ccsync.integrity_fault("${f.rel_path} is listed in the manifest but missing from data/")
+        }
+    }
+}
+
+/// Copies the files of `src` that are in scope into place, and returns their snapshot paths.
+priv fn apply(src: str, p: ccsync.paths.Places, c: ccsync.config.Config, o: Options) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { ccsync.Fault } {
+    let done: Vec<str> = []
+    let linked: u64 = 0
+    let foreign: Vec<str> = []
+    for n in ccsync.disk.walk(src)? {
+        // `mcp-servers.json` belongs in `~/.claude.json`, and is merged there separately.
+        if !(n.kind is .File) || n.rel == ccsync.mcp.FILE { continue }
+        let top = top_of(n.rel)
+        if !o.wants(top) { continue }
+        // Inbound too: no snapshot may replace this machine's login.
+        if ccsync.redact.is_credential(ccsync.redact.leaf(n.rel)) {
+            std.sys.Stdio.eprintln("warning: refusing to restore credential file ${n.rel}")
+            continue
+        }
+        if top == ccsync.snapshot.CODEX || top == ccsync.snapshot.COPILOT {
+            if !foreign.contains(top) { foreign.push(top) }
+            continue
+        }
+        let base = p.claude.clone()
+        let inner = n.rel.clone()
+        let store = top == ccsync.snapshot.PROFILES
+        if store {
+            if !c.profiles_sync || n.rel == top { continue }
+            base = p.profiles()
+            inner = n.rel[top.len() + 1..].clone()
+            if ccsync.snapshot.is_machine_local(inner) { continue }
+        }
+        // A link's target lies outside the backup, so writing through it couldn't be undone.
+        if ccsync.disk.symlink_on_path(base, inner) is .Some(link) {
+            std.sys.Stdio.eprintln("warning: skipping ${n.rel}: ${std.path.join(base, link)} is a symlink")
+            linked += 1
+            continue
+        }
+        done.push(n.rel.clone())
+        if o.dry_run { continue }
+        let from = std.path.join(src, n.rel)
+        let to = std.path.join(base, inner)
+        if !store && !o.overwrite && n.rel.ends_with(".json") && ccsync.disk.exists(to) {
+            merge_file(from, to)?
+        } else {
+            ccsync.disk.copy_file(from, to)?
+        }
+    }
+    if linked > 0 {
+        std.sys.Stdio.eprintln("warning: $linked file(s) were NOT applied because their destination is a symlink (e.g. a dotfiles-managed dir). Update the link target yourself, or replace the link with a real directory and re-run.")
+    }
+    for top in foreign {
+        std.sys.Stdio.eprintln("warning: skipped $top/: the Blood version doesn't restore other tools' state; use the Rust ccsync for it")
+    }
+    done
+}
+
+priv fn top_of(rel: str) -> str {
+    let at = std.text.find(rel, "/") catch { NotFound { .. } => return rel.clone() }
+    rel[..at].clone()
+}
+
+/// Deep-merges one JSON file into another. If either side isn't valid JSON there is nothing to
+/// merge, and the snapshot's file replaces the local one like any other.
+priv fn merge_file(from: str, to: str) needs { std.sys.Fs } fails { ccsync.Fault } {
+    let merged = try {
+        let mine = ccsync.json.parse(ccsync.disk.read_text(to)?, to)?
+        mine.merge(ccsync.json.parse(ccsync.disk.read_text(from)?, from)?)
+        mine.pretty()
+    } catch {
+        ccsync.Fault { .. } => { ccsync.disk.copy_file(from, to)?; return }
+    }
+    ccsync.disk.put(to, std.bytes.of_str(merged))?
+}
+
+/// `<path>.ccsync-backup-<timestamp>`, numbered if that is taken: two restores in one second must
+/// not share a backup, or the second would save already-restored files over the originals.
+priv fn backup_path(path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let stamp = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%Y%m%d-%H%M%S")
+    let base = "${ccsync.config.trim_slash(path)}.ccsync-backup-$stamp"
+    if ccsync.disk.kind_at(base) is .None { return base }
+    let n: u64 = 2
+    while ccsync.disk.kind_at("$base-$n") is .Some(_) { n += 1 }
+    "$base-$n"
+}
+
+/// Keys of settings.json whose value Claude Code runs as a shell command.
+const HELPERS: [str; 4] = ["apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "otelHeadersHelper"]
+
+/// Everything in a settings.json that makes Claude Code run code: hook commands, the status line,
+/// the helper keys, and `env` (think `NODE_OPTIONS=--require ...`). All but hooks are labelled.
+pub fn commands_in(settings: ccsync.json.Json) -> Set<str> {
+    let out: Set<str> = Set.new()
+    if settings.get("hooks") is .Some(hooks) { hook_commands(hooks, mut out) }
+    if settings.get("statusLine") is .Some(line) && line.get_str("command") is .Some(cmd) {
+        let _ = out.insert("statusLine: $cmd")
+    }
+    for key in HELPERS {
+        if settings.get_str(key) is .Some(cmd) { let _ = out.insert("$key: $cmd") }
+    }
+    if settings.get("env") is .Some(env) {
+        for m in env.members {
+            let v = if m.value.tag == .Str { m.value.text.clone() } else { m.value.compact() }
+            let _ = out.insert("env: ${m.key}=$v")
+        }
+    }
+    out
+}
+
+priv fn hook_commands(j: ccsync.json.Json, mut out: Set<str>) {
+    if j.get_str("command") is .Some(cmd) { let _ = out.insert(cmd) }
+    for m in j.members { hook_commands(m.value, mut out) }
+    for v in j.items { hook_commands(v, mut out) }
+}
+
+/// Commands in the staged settings.json that the local one doesn't have. A staged file that
+/// doesn't parse can't be vetted, so it is refused; an unreadable local one just vouches for none.
+priv fn new_settings_commands(data: str, claude: str) -> Vec<str> needs { std.sys.Fs } fails { ccsync.Fault } {
+    let out: Vec<str> = []
+    let staged = std.path.join(data, "settings.json")
+    if !ccsync.disk.exists(staged) { return out }
+    let incoming = commands_in(ccsync.json.parse(ccsync.disk.read_text(staged)?, "the snapshot's settings.json")?)
+    let known = commands_in(ccsync.mcp.read_root(std.path.join(claude, "settings.json")) catch {
+        ccsync.Fault { .. } => ccsync.json.object()
+    })
+    for cmd in incoming.items_view() {
+        if !known.contains(cmd) { out.push(cmd.clone()) }
+    }
+    out.sort()
+    out
+}
+
+/// Asks before installing `commands`; refuses when there is nobody to ask.
+priv fn confirm(commands: Vec<str>) needs { std.sys.Stdio } fails { ccsync.Fault } {
+    std.sys.Stdio.eprintln("the incoming configuration adds commands that will run on this machine:")
+    for cmd in commands { std.sys.Stdio.eprintln("  ${visible(cmd)}") }
+    if !std.sys.Stdio.is_tty(0) {
+        fail ccsync.fault("refusing to install new hooks/commands non-interactively; re-run with --yes to accept them")
+    }
+    let answer = try {
+        std.sys.Stdio.write_err_bytes("install these commands? [y/N] ")?
+        let input = std.io.StdinLineReader.new(std.io.Options {})
+        input.next_line()? ?? ""
+    } catch {
+        _ => fail ccsync.fault("restore aborted: could not read an answer")
+    }
+    let a = answer.trim()
+    if a != "y" && a != "Y" && a != "yes" { fail ccsync.fault("restore aborted: incoming hooks were not accepted") }
+}
+
+/// `s` with control characters spelled out, so a command can't use terminal escapes to hide what
+/// it does from the person approving it.
+pub fn visible(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let bidi = (c >= 8234 && c <= 8238) || (c >= 8294 && c <= 8297)
+        if c < 32 || (c >= 127 && c < 160) || bidi {
+            out.push("\\u{")
+            out.push_hex_u64(c.to_u64(), 1)
+            out.push("}")
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out
+}

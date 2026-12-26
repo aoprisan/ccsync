@@ -1,0 +1,237 @@
+/// JSON documents ccsync edits. Objects keep their keys sorted and print as two-space pretty
+/// JSON, byte for byte what the Rust ccsync writes (`serde_json` without `preserve_order`), so
+/// the two versions agree on the hashes of generated files. Numbers keep their source text.
+namespace ccsync.json
+
+@derive(Eq)
+pub struct Member {
+    pub key: str
+    pub value: Json
+}
+
+@derive(Copy, Eq)
+pub enum Tag {
+    /// `null`, `true`, `false` or a number: `text` is its JSON spelling.
+    Literal
+    /// `text` is the unescaped string.
+    Str
+    List
+    Obj
+}
+
+/// One value. A struct rather than an enum because Blood can't edit an enum's payload in place,
+/// and merging is all in-place edits.
+@derive(Eq)
+pub struct Json {
+    pub tag: Tag
+    pub text: str = ""
+    pub items: Vec<Json> = []
+    pub members: Vec<Member> = []
+}
+
+pub fn literal(text: str) -> Json { Json { tag: .Literal, text: text.clone() } }
+
+pub fn null() -> Json { literal("null") }
+
+pub fn string(text: str) -> Json { Json { tag: .Str, text: text.clone() } }
+
+pub fn list(move items: Vec<Json>) -> Json { Json { tag: .List, items } }
+
+pub fn object() -> Json { Json { tag: .Obj } }
+
+pub fn parse(text: str, label: str) -> Json fails { ccsync.Fault } {
+    let v = std.json.Value.parse(text) catch { e => fail ccsync.fault("parsing $label: ${e.format()}") }
+    of_value(v)
+}
+
+priv fn of_value(v: std.json.Value) -> Json {
+    match v {
+        .Null => null(),
+        .Bool(b) => literal(if b { "true" } else { "false" }),
+        .Number(n) => literal(n.text),
+        .Str(s) => string(s),
+        .List(items) => {
+            let out: Vec<Json> = []
+            for i in 0..items.len() { out.push(of_value(items[i])) }
+            list(move out)
+        }
+        .Object { keys, values } => {
+            let out = object()
+            for i in 0..keys.len() { out.set(keys[i], of_value(values[i])) }
+            out
+        }
+    }
+}
+
+/// Where `key` is, or where it would go, and whether it is there.
+priv fn slot(ms: Vec<Member>, key: str) -> (u64, bool) {
+    let lo: u64 = 0
+    let hi = ms.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match std.text.cmp(ms[mid].key, key) {
+            .Less => { lo = mid + 1 }
+            .Equal => { return (mid, true) }
+            .Greater => { hi = mid }
+        }
+    }
+    (lo, false)
+}
+
+pub fn Json.is_obj(j: Json) -> bool { j.tag == .Obj }
+
+pub fn Json.is_scalar(j: Json) -> bool { j.tag == .Literal || j.tag == .Str }
+
+/// An object with at least one member.
+pub fn Json.is_filled(j: Json) -> bool { j.tag == .Obj && j.members.len() > 0 }
+
+pub fn Json.get(j: Json, key: str) -> Option<view Json> {
+    let (at, hit) = slot(j.members, key)
+    if hit { .Some(j.members[at].value) } else { .None }
+}
+
+/// The text of a string member.
+pub fn Json.get_str(j: Json, key: str) -> Option<str> {
+    if j.get(key) is .Some(v) && v.tag == .Str { .Some(v.text.clone()) } else { .None }
+}
+
+/// Sets `key`, turning anything that isn't an object into one first. A repeated key keeps the
+/// last value, and members stay sorted.
+pub fn Json.set(mut j: Json, key: str, move value: Json) {
+    if j.tag != .Obj { j = object() }
+    let (at, hit) = slot(j.members, key)
+    if hit {
+        j.members[at].value = value
+    } else {
+        // `at` is at most the length, so the insert can't miss.
+        let placed = (try j.members.insert(at, Member { key: key.clone(), value })).is_ok()
+        assert placed
+    }
+}
+
+/// Moves the value at `key` out, leaving `null` in its place; `null` when absent.
+pub fn Json.take(mut j: Json, key: str) -> Json {
+    let (at, hit) = slot(j.members, key)
+    if hit { std.mem.replace(mut j.members[at].value, null()) } else { null() }
+}
+
+/// Moves the object at `key` out to be edited and [[Json.set]] back; `{}` if it isn't one.
+pub fn Json.take_obj(mut j: Json, key: str) -> Json {
+    let v = j.take(key)
+    if v.tag == .Obj { v } else { object() }
+}
+
+/// Deep-merges `incoming` into `base`: objects key by key, arrays of scalars as a union, and
+/// anything else replaced by `incoming`.
+pub fn Json.merge(mut base: Json, incoming: Json) {
+    if base.tag == .Obj && incoming.tag == .Obj {
+        for m in incoming.members {
+            let mine = base.take(m.key)
+            mine.merge(m.value)
+            base.set(m.key, move mine)
+        }
+    } else if base.tag == .List && incoming.tag == .List && all_scalar(base.items) && all_scalar(incoming.items) {
+        for v in incoming.items {
+            if !base.items.contains(v) { base.items.push(v.clone()) }
+        }
+    } else {
+        base = incoming.clone()
+    }
+}
+
+priv fn all_scalar(xs: Vec<Json>) -> bool {
+    for x in xs {
+        if !x.is_scalar() { return false }
+    }
+    true
+}
+
+pub fn Json.pretty(j: Json) -> str {
+    let out = std.bytes.Bytes.new()
+    write(mut out, j, 0)
+    std.text.from_utf8_lossy(out)
+}
+
+/// One-line form, for showing a value inside a message.
+pub fn Json.compact(j: Json) -> str {
+    match j.tag {
+        .List => {
+            let parts: Vec<str> = []
+            for x in j.items { parts.push(x.compact()) }
+            "[${std.text.join(parts, ",")}]"
+        }
+        .Obj => {
+            let parts: Vec<str> = []
+            for m in j.members { parts.push("${string(m.key).pretty()}:${m.value.compact()}") }
+            "{${std.text.join(parts, ",")}}"
+        }
+        _ => j.pretty(),
+    }
+}
+
+priv fn newline(mut out: std.bytes.Bytes, depth: u64) {
+    out.push_byte('\n')
+    for _ in 0..depth { out.push_str("  ") }
+}
+
+priv fn write(mut out: std.bytes.Bytes, j: Json, depth: u64) {
+    match j.tag {
+        .Literal => out.push_str(j.text),
+        .Str => write_str(mut out, j.text),
+        .List => {
+            if j.items.is_empty() {
+                out.push_str("[]")
+                return
+            }
+            out.push_byte('[')
+            for i in 0..j.items.len() {
+                if i > 0 { out.push_byte(',') }
+                newline(mut out, depth + 1)
+                write(mut out, j.items[i], depth + 1)
+            }
+            newline(mut out, depth)
+            out.push_byte(']')
+        }
+        .Obj => {
+            if j.members.is_empty() {
+                out.push_str("{}")
+                return
+            }
+            out.push_byte('{')
+            for i in 0..j.members.len() {
+                if i > 0 { out.push_byte(',') }
+                newline(mut out, depth + 1)
+                write_str(mut out, j.members[i].key)
+                out.push_str(": ")
+                write(mut out, j.members[i].value, depth + 1)
+            }
+            newline(mut out, depth)
+            out.push_byte('}')
+        }
+    }
+}
+
+const HEX: [u8; 16] = b"0123456789abcdef"
+
+priv fn write_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            8 => out.push_str("\\b"),
+            12 => out.push_str("\\f"),
+            c if c < 32 => {
+                out.push_str("\\u00")
+                out.push_byte(HEX[(c >> 4).to_u64()])
+                out.push_byte(HEX[(c & 15).to_u64()])
+            }
+            c => out.push_byte(c),
+        }
+    }
+    out.push_byte('"')
+}

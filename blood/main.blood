@@ -1,0 +1,274 @@
+/// The command line. Each command is a few calls into the modules beside this one.
+namespace ccsync
+
+/// Sync and back up Claude Code settings, sessions, and memory across machines
+@derive(cli.Command)
+@cli.Command(name: "ccsync", version: "0.1.0-blood")
+enum Cli {
+    /// Write a default config file, or set the remote in an existing one
+    Init {
+        @cli.Command(help: "Git remote URL for sync/backup", value_name: "URL")
+        remote: Option<str>,
+    }
+    /// Build a sanitized snapshot of ~/.claude into the staging directory
+    Snapshot {
+        @cli.Command(help: "Report what would be captured without writing anything")
+        dry_run: bool,
+        @cli.Command(help: "Include config files even if they look like they contain secrets")
+        allow_secrets: bool,
+    }
+    /// Show what a snapshot would capture (same as `snapshot --dry-run`)
+    Status {}
+    /// Publish the staged snapshot to the git remote
+    Push {
+        @cli.Command(help: "Git remote URL (overrides config)", value_name: "URL")
+        remote: Option<str>,
+    }
+    /// Fetch a snapshot from the git remote into staging
+    Pull {
+        @cli.Command(help: "Git remote URL (overrides config)", value_name: "URL")
+        remote: Option<str>,
+        @cli.Command(help: "Another machine's snapshot (see `ccsync machines`)", value_name: "MACHINE")
+        from: Option<str>,
+        @cli.Command(help: "The snapshot as of a past commit (see `ccsync history`)", value_name: "COMMIT")
+        at: Option<str>,
+    }
+    /// Apply the staged snapshot to the local ~/.claude (backs up first)
+    Restore {
+        @cli.Command(help: "Show what would change without writing anything")
+        dry_run: bool,
+        @cli.Command(help: "Restore transcripts verbatim, without remapping absolute paths")
+        no_remap: bool,
+        @cli.Command(help: "Replace config files wholesale instead of deep-merging JSON")
+        overwrite: bool,
+        @cli.Command(help: "Accept incoming hooks and other commands without confirmation")
+        yes: bool,
+        @cli.Command(help: "Restore only these top-level components, e.g. skills,commands", delimiter: ",", value_name: "COMPONENTS")
+        only: Vec<str>,
+    }
+    /// Show how local ~/.claude differs from the staged (or remote) snapshot
+    Diff {
+        @cli.Command(help: "Compare against the latest snapshot on the git remote")
+        remote: bool,
+        @cli.Command(help: "With --remote: compare against another machine's snapshot", value_name: "MACHINE", require: "remote")
+        from: Option<str>,
+    }
+    /// List snapshot history on the git remote, newest first
+    History {
+        @cli.Command(help: "Maximum number of commits to show", default: "20")
+        limit: u64,
+        @cli.Command(help: "Git remote URL (overrides config)", value_name: "URL")
+        remote: Option<str>,
+    }
+    /// List every machine with a snapshot on the git remote
+    Machines {
+        @cli.Command(help: "Git remote URL (overrides config)", value_name: "URL")
+        remote: Option<str>,
+    }
+    /// Restore ~/.claude from a past snapshot commit (pull --at, then restore)
+    Rollback {
+        @cli.Command(positional: true, help: "Commit hash from `ccsync history`")
+        commit: str,
+        @cli.Command(help: "Git remote URL (overrides config)", value_name: "URL")
+        remote: Option<str>,
+        @cli.Command(help: "Roll back to another machine's snapshot at that commit", value_name: "MACHINE")
+        from: Option<str>,
+        @cli.Command(help: "Restore only these top-level components", delimiter: ",", value_name: "COMPONENTS")
+        only: Vec<str>,
+        @cli.Command(help: "Accept incoming hooks and other commands without confirmation")
+        yes: bool,
+    }
+    /// Snapshot, then push
+    Backup {
+        @cli.Command(help: "Git remote URL (overrides config)", value_name: "URL")
+        remote: Option<str>,
+        @cli.Command(help: "Include config files even if they look like they contain secrets")
+        allow_secrets: bool,
+        @cli.Command(help: "List what would be backed up, and where, without doing it")
+        dry_run: bool,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            run(cli.parse<Cli>(std.os.args())?)?
+            0
+        } catch {
+            Fault { msg, .. } => { std.sys.Stdio.eprintln("error: $msg"); 1 }
+            u => cli.report(u)
+        }
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { Fault } {
+    std.sys.Stdio.write_out("$line\n") catch {
+        std.sys.IoError { kind, .. } => fail fault("writing output: ${kind.message()}")
+    }
+}
+
+priv fn run(command: Cli) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Fault } {
+    let p = ccsync.paths.Places.from_env()?
+    let c = ccsync.config.load(p.config())?
+    match command {
+        .Init { remote } => init(p, c, remote)?,
+        .Snapshot { dry_run, allow_secrets } => take(p, c, ccsync.snapshot.Options { dry_run, allow_secrets })?,
+        .Status {} => take(p, c, ccsync.snapshot.Options { dry_run: true })?,
+        .Push { remote } => push(p, c, remote)?,
+        .Pull { remote, from, at } => pull(p, c, remote, from, at)?,
+        .Restore { dry_run, no_remap, overwrite, yes, only } => {
+            restore(p, c, ccsync.restore.Options { dry_run, remap: !no_remap, overwrite, yes, only: only.clone() })?
+        }
+        .Diff { remote, from } => diff(p, c, remote, from)?,
+        .History { limit, remote } => history(p, c, limit, remote)?,
+        .Machines { remote } => machines(p, c, remote)?,
+        .Rollback { commit, remote, from, only, yes } => {
+            pull(p, c, remote, from, .Some(commit.clone()))?
+            restore(p, c, ccsync.restore.Options { yes, only: only.clone() })?
+        }
+        .Backup { remote, allow_secrets, dry_run } => {
+            // Before the snapshot: without a remote the work would be for nothing.
+            let url = remote_of(c, remote)?
+            take(p, c, ccsync.snapshot.Options { dry_run, allow_secrets })?
+            if dry_run { say("would push snapshot to $url")? } else { push(p, c, remote)? }
+        }
+    }
+}
+
+priv fn remote_of(c: ccsync.config.Config, explicit: Option<str>) -> str fails { Fault } {
+    explicit.clone() ?? c.remote.clone() ?? { fail fault("no remote configured; run `ccsync init --remote <git-url>`, or pass --remote") }
+}
+
+priv fn init(p: ccsync.paths.Places, c: ccsync.config.Config, remote: Option<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    let path = p.config()
+    if remote is .Some(url) {
+        ccsync.config.set_key(path, "remote", url)?
+    } else if !ccsync.disk.exists(path) {
+        ccsync.disk.put(path, std.bytes.of_str(ccsync.config.DEFAULT))?
+    }
+    say("wrote config to $path")?
+    if remote is .None && c.remote is .None {
+        say("tip: set a remote with `ccsync init --remote <git-url>` to enable git sync")?
+    }
+}
+
+pub fn human_size(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let value = bytes.to_f64() / 1024.0
+    for unit in ["KiB", "MiB", "GiB"] {
+        if value < 1024.0 {
+            let out = ""
+            out.push_f64_ties_even(value, 1)
+            return "$out $unit"
+        }
+        value = value / 1024.0
+    }
+    let out = ""
+    out.push_f64_ties_even(value, 1)
+    "$out TiB"
+}
+
+priv fn take(p: ccsync.paths.Places, c: ccsync.config.Config, o: ccsync.snapshot.Options) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Fault } {
+    let m = ccsync.snapshot.build(p, c, p.staging(), o)?
+    let total: u64 = 0
+    for f in m.files { total += f.size }
+    say("${if o.dry_run { "would capture" } else { "captured" }} ${m.files.len()} files (${human_size(total)}) from ${p.claude}")?
+    if o.dry_run {
+        for f in m.files { say("  copy ${f.rel_path} -> data/${f.rel_path} (${human_size(f.size)})")? }
+    }
+    if m.redacted_spans > 0 {
+        say("  ${m.redacted_spans} secret-shaped span(s) redacted from transcripts in the staged copy")?
+    }
+    if m.project_roots.len() > 0 { say("  ${m.project_roots.len()} session project root(s) recorded for remapping")? }
+    let unknown = ccsync.snapshot.unclassified(p, c)?
+    if unknown.len() > 0 {
+        say("  warning: not classified by include/exclude (never synced): ${std.text.join(unknown, ", ")}")?
+        say("    add them to `include` or `exclude` in the config to silence this")?
+    }
+    let links = ccsync.snapshot.plan(p, c)?.symlinks
+    if links.len() > 0 {
+        say("  warning: ${links.len()} symlink(s) skipped (links are never followed, so their targets are not synced): ${std.text.join(links, ", ")}")?
+    }
+    if c.include_mcp_servers && ccsync.mcp.extract_file(p.claude_json)? is .Some(doc) {
+        say("  ${ccsync.mcp.count(doc)} local MCP server(s) bundled from ${p.claude_json}")?
+    }
+    if !o.dry_run { say("  staged at ${p.staging()}")? }
+}
+
+priv fn push(p: ccsync.paths.Places, c: ccsync.config.Config, remote: Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Fault } {
+    let staging = p.staging()
+    ccsync.snapshot.require_staged(staging)?
+    let url = remote_of(c, remote)?
+    let marker = ccsync.paths.pulled_marker(staging)
+    if ccsync.disk.exists(marker) {
+        let source = ccsync.disk.read_text(marker)?.trim()
+        fail fault("staging holds a pulled snapshot ($source), not this machine's state; pushing it would overwrite machines/${c.machine} with it. Run `ccsync snapshot` (or `ccsync backup`) first")
+    }
+    if c.machine_id is .None {
+        // Pinned on the first push, so a hostname change later doesn't start a second history.
+        ccsync.config.set_key(p.config(), "machine_id", c.machine)?
+        std.sys.Stdio.eprintln("recorded machine_id = \"${c.machine}\" in the config")
+    }
+    ccsync.git.push(p, url, staging, c.machine)?
+    say("pushed snapshot to $url (machine ${c.machine})")?
+}
+
+priv fn pull(p: ccsync.paths.Places, c: ccsync.config.Config, remote: Option<str>, from: Option<str>, at: Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Fault } {
+    let url = remote_of(c, remote)?
+    ccsync.git.pull(p, url, p.staging(), from, c.machine, at)?
+    say(if at is .Some(commit) { "pulled snapshot at $commit from $url" } else { "pulled snapshot from $url" })?
+    say("  staged at ${p.staging()} — run `ccsync restore` to apply")?
+}
+
+priv fn restore(p: ccsync.paths.Places, c: ccsync.config.Config, o: ccsync.restore.Options) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Fault } {
+    let r = ccsync.restore.run(p, c, p.staging(), o)?
+    if r.mappings.len() > 0 {
+        say("path remapping:")?
+        for m in r.mappings { say("  ${m.from} -> ${m.to}")? }
+    }
+    if r.backup is .Some(to) { say("backed up existing ${p.claude} to $to")? }
+    if r.claude_json_backup is .Some(to) { say("backed up existing ${p.claude_json} to $to")? }
+    say("${if o.dry_run { "would restore" } else { "restored" }} ${r.files.len()} files to ${p.claude}")?
+    if r.mcp_servers > 0 {
+        say("${if o.dry_run { "would merge" } else { "merged" }} ${r.mcp_servers} local MCP server(s) into ${p.claude_json}")?
+    }
+}
+
+priv fn diff(p: ccsync.paths.Places, c: ccsync.config.Config, remote: bool, from: Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Fault } {
+    let label = "staged snapshot"
+    let other = if remote {
+        label = if from is .Some(name) { "remote snapshot of \"$name\"" } else { "remote snapshot" }
+        ccsync.git.remote_manifest(p, remote_of(c, .None)?, from, c.machine)?
+    } else {
+        ccsync.snapshot.require_staged(p.staging())?
+        ccsync.manifest.read(p.staging())?
+    }
+    let entries = ccsync.diff.against(p, c, other)?
+    if entries.is_empty() { return say("local ${p.claude} matches the $label")? }
+    for e in entries {
+        let tag = match e.state {
+            .LocalOnly => "local only   ",
+            .SnapshotOnly => "snapshot only",
+            .Changed => "differs      ",
+        }
+        say("  $tag ${e.rel}")?
+    }
+    say("${entries.len()} difference(s) vs the $label; `ccsync snapshot` refreshes staging, `ccsync restore` applies it")?
+}
+
+priv fn history(p: ccsync.paths.Places, c: ccsync.config.Config, limit: u64, remote: Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Fault } {
+    let commits = ccsync.git.history(p, remote_of(c, remote)?, limit)?
+    if commits.is_empty() { return say("no snapshot history yet; `ccsync backup` creates the first commit")? }
+    for h in commits { say("${h.hash}  ${h.date}  ${h.subject}")? }
+    say("restore one with `ccsync rollback <commit>` (or `ccsync pull --at <commit>`)")?
+}
+
+priv fn machines(p: ccsync.paths.Places, c: ccsync.config.Config, remote: Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Fault } {
+    let url = remote_of(c, remote)?
+    let all = ccsync.git.machines(p, url)?
+    if all.is_empty() { return say("no machine snapshots on $url yet")? }
+    for (name, m) in all {
+        say("${if name == c.machine { "* " } else { "  " }}$name  —  host ${m.source_host}, ${m.files.len()} file(s), ${m.created_at}, ccsync ${m.ccsync_version}")?
+    }
+    say("pull another machine's snapshot with `ccsync pull --from <machine>`")?
+}

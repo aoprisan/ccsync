@@ -1,0 +1,120 @@
+/// MCP server definitions, which Claude Code keeps in `~/.claude.json` next to OAuth tokens and
+/// trust decisions. Only the `mcpServers` objects travel, as `mcp-servers.json` in the snapshot,
+/// and restoring merges them back without touching any other key.
+namespace ccsync.mcp
+
+pub const FILE: str = "mcp-servers.json"
+
+/// The user-scope and per-project `mcpServers` of a parsed `~/.claude.json`, or `.None`.
+pub fn extract(root: ccsync.json.Json) -> Option<ccsync.json.Json> {
+    let out = ccsync.json.object()
+    if root.get("mcpServers") is .Some(servers) && servers.is_filled() { out.set("mcpServers", servers.to_owned()) }
+    let projects = ccsync.json.object()
+    if root.get("projects") is .Some(by_path) {
+        for m in by_path.members {
+            if m.value.get("mcpServers") is .Some(servers) && servers.is_filled() {
+                let wrapper = ccsync.json.object()
+                wrapper.set("mcpServers", servers.to_owned())
+                projects.set(m.key, move wrapper)
+            }
+        }
+    }
+    if projects.is_filled() { out.set("projects", move projects) }
+    if out.is_filled() { .Some(out) } else { .None }
+}
+
+/// The extracted servers of the file at `path`; `.None` when it is absent or defines none.
+pub fn extract_file(path: str) -> Option<ccsync.json.Json> needs { std.sys.Fs } fails { ccsync.Fault } {
+    if !ccsync.disk.exists(path) { return .None }
+    extract(ccsync.json.parse(ccsync.disk.read_text(path)?, path)?)
+}
+
+priv fn servers_in(doc: ccsync.json.Json) -> u64 {
+    if doc.get("mcpServers") is .Some(s) { s.members.len() } else { 0 }
+}
+
+/// How many server definitions a document holds, across both scopes.
+pub fn count(doc: ccsync.json.Json) -> u64 {
+    let n = servers_in(doc)
+    if doc.get("projects") is .Some(ps) {
+        for m in ps.members { n += servers_in(m.value) }
+    }
+    n
+}
+
+/// The launch command of every stdio server, as shown when a restore asks for confirmation.
+pub fn commands(doc: ccsync.json.Json) -> Set<str> {
+    let out: Set<str> = Set.new()
+    collect(doc, "", mut out)
+    if doc.get("projects") is .Some(ps) {
+        for m in ps.members { collect(m.value, " (${m.key})", mut out) }
+    }
+    out
+}
+
+priv fn collect(holder: ccsync.json.Json, scope_label: str, mut out: Set<str>) {
+    let .Some(servers) = holder.get("mcpServers") else { return }
+    for m in servers.members {
+        let .Some(cmd) = m.value.get_str("command") else { continue }
+        let line = "mcp ${m.key}$scope_label: $cmd"
+        if m.value.get("args") is .Some(args) {
+            for a in args.items {
+                line.push(" ")
+                line.push(if a.tag == .Str { a.text.clone() } else { a.compact() })
+            }
+        }
+        let _ = out.insert(line)
+    }
+}
+
+/// Merges the servers of `doc` into `root`, remapping project paths. `overwrite` replaces a
+/// server of the same name instead of merging into it.
+pub fn merge(mut root: ccsync.json.Json, doc: ccsync.json.Json, ms: Vec<ccsync.remap.Mapping>, overwrite: bool) {
+    if doc.get("mcpServers") is .Some(servers) && servers.is_obj() { merge_servers(mut root, servers, overwrite) }
+    if doc.get("projects") is .Some(ps) && ps.is_obj() {
+        let by_path = root.take_obj("projects")
+        for m in ps.members {
+            let .Some(servers) = m.value.get("mcpServers") else { continue }
+            if !servers.is_obj() { continue }
+            let key = ccsync.remap.path(m.key, ms) ?? m.key.clone()
+            let project = by_path.take_obj(key)
+            merge_servers(mut project, servers, overwrite)
+            by_path.set(key, move project)
+        }
+        root.set("projects", move by_path)
+    }
+}
+
+priv fn merge_servers(mut holder: ccsync.json.Json, servers: ccsync.json.Json, overwrite: bool) {
+    let target = holder.take_obj("mcpServers")
+    for m in servers.members {
+        if overwrite {
+            target.set(m.key, m.value.clone())
+        } else {
+            let mine = target.take(m.key)
+            mine.merge(m.value)
+            target.set(m.key, move mine)
+        }
+    }
+    holder.set("mcpServers", move target)
+}
+
+/// The parsed `~/.claude.json`, or an empty object when it is absent or isn't one.
+pub fn read_root(path: str) -> ccsync.json.Json needs { std.sys.Fs } fails { ccsync.Fault } {
+    if !ccsync.disk.exists(path) { return ccsync.json.object() }
+    let root = ccsync.json.parse(ccsync.disk.read_text(path)?, path)?
+    if root.is_obj() { root } else { ccsync.json.object() }
+}
+
+/// Launch commands a merge would add or change. Diffed against the simulated merge, so arguments
+/// already unioned by an earlier restore aren't asked about again.
+pub fn new_commands(before: ccsync.json.Json, doc: ccsync.json.Json, ms: Vec<ccsync.remap.Mapping>, overwrite: bool) -> Vec<str> {
+    let after = before.clone()
+    merge(mut after, doc, ms, overwrite)
+    let known = commands(before)
+    let out: Vec<str> = []
+    for c in commands(after).items_view() {
+        if !known.contains(c) { out.push(c.clone()) }
+    }
+    out
+}

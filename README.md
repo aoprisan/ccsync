@@ -76,6 +76,9 @@ cargo build --release       # binary at target/release/ccsync
 The crates.io package is named `claude-sync` because `ccsync` there is an
 unrelated project — `cargo install ccsync` installs *that* tool, not this one.
 
+There is also a [port of the core commands to Blood](blood/README.md), which shares the Rust
+version's config, snapshots and sync repo.
+
 ## Quickstart
 
 **On the source machine:**

@@ -1,0 +1,279 @@
+/// Building a snapshot: walk `~/.claude`, apply the include/exclude rules, block credentials,
+/// scan for secrets, and stage the surviving files with a manifest.
+///
+///     <staging>/manifest.json
+///     <staging>/data/settings.json
+///     <staging>/data/projects/-home-user-x/session.jsonl
+namespace ccsync.snapshot
+
+/// Reserved top-level names in `data/` that don't belong in `~/.claude`.
+pub const PROFILES: str = "ccsync-profiles"
+
+pub const CODEX: str = "ccsync-codex"
+
+pub const COPILOT: str = "ccsync-copilot"
+
+/// Files of the profile store that stay on their machine: the active-profile journal, and the
+/// record of commands approved here. Neither is captured, nor accepted from a snapshot.
+pub fn is_machine_local(inner: str) -> bool { inner == "active.json" || inner == "trusted.json" }
+
+@derive(Copy)
+pub struct Options {
+    /// Compute the manifest without staging anything.
+    pub dry_run: bool = false
+    pub allow_secrets: bool = false
+}
+
+/// One file chosen for capture.
+priv struct Planned {
+    abs: str
+    rel: str
+}
+
+/// What a snapshot takes, sorted by path, and the symlinks it leaves behind.
+pub struct Plan {
+    priv files: Vec<Planned>
+    pub symlinks: Vec<str>
+}
+
+/// Resolves the complete file list before any file is read. An include that isn't a plain
+/// relative path is refused, since it could reach `~/.claude.json` from outside the tree.
+pub fn plan(p: ccsync.paths.Places, c: ccsync.config.Config) -> Plan needs { std.sys.Fs } fails { ccsync.Fault } {
+    let out = Plan { files: [], symlinks: [] }
+    for raw in c.include {
+        if !ccsync.disk.is_plain(ccsync.config.trim_slash(raw)) {
+            fail ccsync.fault("invalid include entry \"$raw\": must be a relative path inside the claude dir (no absolute paths, `.` or `..` components)")
+        }
+    }
+    for raw in c.include {
+        let entry = ccsync.config.trim_slash(raw)
+        // `todos` is per-session state, so it goes with the sessions.
+        if (entry == "projects" || entry == "todos") && !c.include_sessions { continue }
+        add(p.claude, entry, "", c, mut out)?
+    }
+    if c.profiles_sync && ccsync.disk.is_dir(p.profiles()) {
+        for e in ccsync.disk.list(p.profiles())? {
+            if !is_machine_local(e.name) { add(p.profiles(), e.name, "$PROFILES/", c, mut out)? }
+        }
+    }
+    // Overlapping includes name a file twice.
+    out.files.sort_by { a, b => std.text.cmp(a.rel, b.rel) }
+    out.files.dedup_by { a, b => a.rel == b.rel }
+    out.symlinks.sort()
+    out.symlinks.dedup()
+    out
+}
+
+/// Adds `entry` of `base`, a file or a whole tree. No symlink is followed, wherever it sits: one
+/// could point anywhere, credentials included.
+priv fn add(base: str, entry: str, prefix: str, c: ccsync.config.Config, mut out: Plan) needs { std.sys.Fs } fails { ccsync.Fault } {
+    if ccsync.disk.symlink_on_path(base, entry) is .Some(link) {
+        let rel = "$prefix$link"
+        if !c.is_excluded(rel) { out.symlinks.push(rel) }
+        return
+    }
+    let root = std.path.join(base, entry)
+    match ccsync.disk.kind_at(root) {
+        .Some(.File) => add_node(root, "$prefix$entry", .File, c, mut out)?,
+        // Nested git metadata can't be committed inside the sync repo, and that history already
+        // has a remote of its own.
+        .Some(.Dir) => {
+            for n in ccsync.disk.walk(root, true)? {
+                add_node(std.path.join(root, n.rel), "$prefix$entry/${n.rel}", n.kind, c, mut out)?
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn add_node(abs: str, rel: str, kind: std.sys.FileKind, c: ccsync.config.Config, mut out: Plan) fails { ccsync.Fault } {
+    match kind {
+        .Symlink => { if !c.is_excluded(rel) { out.symlinks.push(rel.clone()) } }
+        .File => {
+            // Before the exclude check: a credential file in the tree is worth stopping for.
+            if ccsync.redact.is_credential(ccsync.redact.leaf(rel)) {
+                fail ccsync.fault("refusing to include credential file: $rel")
+            }
+            if !c.is_excluded(rel) { out.files.push(Planned { abs: abs.clone(), rel: rel.clone() }) }
+        }
+        _ => {}
+    }
+}
+
+/// Builds the snapshot into `staging`, unless `dry_run`. The new
+/// snapshot replaces the old one whole, and only once complete.
+pub fn build(p: ccsync.paths.Places, c: ccsync.config.Config, staging: str, o: Options) -> ccsync.manifest.Manifest needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { ccsync.Fault } {
+    if c.other_tools.len() > 0 {
+        // Capturing without them would publish a snapshot that drops them from the backup.
+        fail ccsync.fault("the config enables [${std.text.join(c.other_tools, "] and [")}], which the Blood version can't capture; use the Rust ccsync, or set `enabled = false`")
+    }
+    let files = plan(p, c)?.files
+    if o.dry_run { return capture(p, c, files, .None, o.allow_secrets)? }
+    let fresh = open_incoming(staging)?
+    let m = capture(p, c, files, .Some(std.path.join(fresh, "data")), o.allow_secrets) catch {
+        e => { discard(fresh); fail e }
+    }
+    m.write(fresh) catch { e => { discard(fresh); fail e } }
+    install(fresh, staging)?
+    m
+}
+
+/// Scans, hashes and, given a `data` directory, stages every planned file.
+priv fn capture(p: ccsync.paths.Places, c: ccsync.config.Config, files: Vec<Planned>, data: Option<str>, allow_secrets: bool) -> ccsync.manifest.Manifest needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { ccsync.Fault } {
+    let scanner = ccsync.redact.Scanner.new()?
+    let m = ccsync.manifest.Manifest {
+        manifest_version: ccsync.manifest.VERSION,
+        ccsync_version: ccsync.manifest.TOOL_VERSION.clone(),
+        source_host: ccsync.config.hostname(),
+        source_home: p.home.clone(),
+        created_at: std.time.format_rfc3339(std.sys.Clock.wall()),
+        files: [],
+        project_roots: [],
+        source_home_siblings: siblings(p.home),
+    }
+    if data is .Some(dir) { ccsync.disk.make_dir(dir)? }
+
+    for f in files {
+        let bytes = ccsync.disk.read(f.abs)?
+        if !allow_secrets {
+            let transcript = ccsync.redact.is_transcript(f.rel)
+            // Invalid bytes decode to U+FFFD, so one can't smuggle a secret past the scan.
+            if transcript && c.transcripts == .Redact {
+                if scanner.redact(std.text.from_utf8_lossy(bytes)) is .Some(r) {
+                    m.redacted_spans += r.spans
+                    bytes = std.bytes.of_str(r.text)
+                }
+            } else if (transcript && c.transcripts == .Abort) || ccsync.redact.is_scanned(f.rel) {
+                if scanner.scan(std.text.from_utf8_lossy(bytes)) is .Some(hint) {
+                    fail ccsync.secret_fault(f.rel, hint)
+                }
+            }
+        }
+        // The hash is of what lands in staging, redactions included: restore checks it.
+        stage(mut m, data, f.rel, bytes)?
+    }
+
+    if c.include_sessions { m.project_roots = project_roots(p)? }
+    if c.include_mcp_servers && ccsync.mcp.extract_file(p.claude_json)? is .Some(doc) {
+        let blob = doc.pretty()
+        if !allow_secrets && scanner.scan(blob) is .Some(hint) { fail ccsync.secret_fault(ccsync.mcp.FILE, hint) }
+        stage(mut m, data, ccsync.mcp.FILE, std.bytes.of_str(blob))?
+    }
+    m
+}
+
+priv fn stage(mut m: ccsync.manifest.Manifest, data: Option<str>, rel: str, bytes: [u8]) needs { std.sys.Fs } fails { ccsync.Fault } {
+    m.files.push(ccsync.manifest.FileEntry {
+        rel_path: rel.clone(),
+        sha256: ccsync.disk.sha256_hex(bytes),
+        size: bytes.len(),
+    })
+    if data is .Some(dir) { ccsync.disk.put(std.path.join(dir, rel), bytes)? }
+}
+
+/// The real directory behind each session directory name. The names are ambiguous, so ask the
+/// `projects` keys of `~/.claude.json` (which Claude Code derived them from), then the live
+/// filesystem, and only then guess.
+priv fn project_roots(p: ccsync.paths.Places) -> Vec<ccsync.manifest.ProjectRoot> needs { std.sys.Fs } fails { ccsync.Fault } {
+    let out: Vec<ccsync.manifest.ProjectRoot> = []
+    let projects = std.path.join(p.claude, "projects")
+    if !ccsync.disk.is_dir(projects) { return out }
+    let known = known_projects(p.claude_json)
+    for e in ccsync.disk.list(projects)? {
+        if !(e.kind is .Dir) { continue }
+        let decoded_path = known.lookup(e.name) ?? ccsync.paths.resolve_on_disk(e.name) ?? ccsync.paths.decode_naive(e.name)
+        out.push(ccsync.manifest.ProjectRoot { encoded: e.name.clone(), decoded_path })
+    }
+    out
+}
+
+priv fn known_projects(claude_json: str) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    // An unreadable file only costs precision here; MCP extraction reports it.
+    let root = ccsync.mcp.read_root(claude_json) catch { ccsync.Fault { .. } => return out }
+    if root.get("projects") is .Some(ps) {
+        for m in ps.members {
+            let encoded = ccsync.paths.encode_path(m.key)
+            // Two paths can share a name: prefer one that still exists, else the first.
+            let better = match out.lookup(encoded) {
+                .None => true,
+                .Some(prev) => !ccsync.disk.is_dir(prev) && ccsync.disk.is_dir(m.key),
+            }
+            if better { let _ = out.put(encoded, m.key.clone()) }
+        }
+    }
+    out
+}
+
+/// Directories beside `home` whose encoded name extends its own with a dash. One that encodes to
+/// exactly the same name can't be told apart and would shield `home` from its own mapping.
+priv fn siblings(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let parent = std.path.parent(home) catch { NotFound { .. } => return out }
+    let prefix = "${ccsync.paths.encode_prefix(ccsync.redact.leaf(home))}-"
+    let entries = std.sys.Fs.list(parent) catch { std.sys.IoError { .. } => return out }
+    for e in entries {
+        let path = std.path.join(parent, e.name)
+        if ccsync.paths.encode_prefix(e.name).starts_with(prefix) && ccsync.disk.is_dir(path) { out.push(path) }
+    }
+    out.sort()
+    out
+}
+
+/// Top-level entries of `~/.claude` that neither `include` nor `exclude` names, and so never
+/// travel. Reported, so new Claude Code state isn't lost unnoticed.
+pub fn unclassified(p: ccsync.paths.Places, c: ccsync.config.Config) -> Vec<str> needs { std.sys.Fs } fails { ccsync.Fault } {
+    let out: Vec<str> = []
+    if !ccsync.disk.is_dir(p.claude) { return out }
+    for e in ccsync.disk.list(p.claude)? {
+        let named = c.is_excluded(e.name)
+        for i in c.include { named = named || ccsync.config.trim_slash(i) == e.name }
+        if !named { out.push(e.name.clone()) }
+    }
+    out
+}
+
+/// Fails unless `staging` holds a snapshot.
+pub fn require_staged(staging: str) needs { std.sys.Fs } fails { ccsync.Fault } {
+    if !ccsync.disk.exists(std.path.join(staging, ccsync.manifest.NAME)) || !ccsync.disk.is_dir(std.path.join(staging, "data")) {
+        fail ccsync.fault("no snapshot found in the staging directory ($staging); run `ccsync snapshot` or `ccsync pull` first")
+    }
+}
+
+/// An empty directory beside `staging` to build the next snapshot in; hand it to [[install]] or
+/// [[discard]].
+pub fn open_incoming(staging: str) -> str needs { std.sys.Fs, std.sys.Process } fails { ccsync.Fault } {
+    beside(staging, ".ccsync-incoming")?
+}
+
+/// A new, empty `<name>-<pid>` directory next to `staging`, on the same filesystem.
+pub fn beside(staging: str, name: str) -> str needs { std.sys.Fs, std.sys.Process } fails { ccsync.Fault } {
+    ccsync.disk.make_parent(staging)?
+    let dir = "${staging[..staging.len() - ccsync.redact.leaf(staging).len()]}$name-${std.sys.Process.pid()}"
+    if ccsync.disk.kind_at(dir) is .Some(_) { ccsync.disk.remove_tree(dir)? }
+    ccsync.disk.make_dir(dir)?
+    dir
+}
+
+/// Removes a directory of ccsync's own; one that won't go only wastes space, so that isn't an error.
+pub fn discard(dir: str) needs { std.sys.Fs } { let _ = (try ccsync.disk.remove_tree(dir)).is_ok() }
+
+/// Swaps the finished `fresh` in as `staging`. Until the rename succeeds the old snapshot is
+/// intact, so a failed pull or snapshot never leaves half of one.
+pub fn install(fresh: str, staging: str) needs { std.sys.Fs, std.sys.Process } fails { ccsync.Fault } {
+    if !ccsync.disk.exists(std.path.join(fresh, ccsync.manifest.NAME)) {
+        discard(fresh)
+        fail ccsync.fault("no ${ccsync.manifest.NAME} in the incoming snapshot; not a ccsync snapshot")
+    }
+    let had_old = ccsync.disk.kind_at(staging) is .Some(_)
+    let old = beside(staging, ".ccsync-staging-old")?
+    if had_old { ccsync.disk.rename(staging, std.path.join(old, "staging"))? }
+    ccsync.disk.rename(fresh, staging) catch {
+        e => {
+            if had_old { ccsync.disk.rename(std.path.join(old, "staging"), staging)? }
+            discard(fresh)
+            fail e
+        }
+    }
+    discard(old)
+}

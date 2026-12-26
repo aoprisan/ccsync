@@ -1,0 +1,217 @@
+/// Snapshot and restore against real scratch directories.
+namespace ccsync
+
+/// A home with one of everything, at `<dir>/alice`.
+priv fn seed(dir: str) -> ccsync.paths.Places needs { std.sys.Fs } fails { Fault } {
+    let p = ccsync.paths.Places.at(std.path.join(dir, "alice"))
+    put(p.claude, "settings.json", "{\"model\":\"m\",\"hooks\":{\"Stop\":[{\"command\":\"echo hi\"}]}}")?
+    put(p.claude, "skills/a/SKILL.md", "a")?
+    put(p.claude, "skills/a/.git/HEAD", "x")?
+    put(p.claude, "settings.local.json", "{}")?
+    ccsync.disk.make_dir(std.path.join(p.home, "my-app"))?
+    let name = ccsync.paths.encode_path(std.path.join(p.home, "my-app"))
+    put(p.claude, "projects/$name/s.jsonl", "{\"cwd\":\"${p.home}/my-app\",\"k\":\"sk-${"a1B2".repeat(8)}\"}\n")?
+    ccsync.disk.put(p.claude_json, std.bytes.of_str("{\"token\":\"t\",\"mcpServers\":{\"fs\":{\"command\":\"npx\"}}}"))?
+    p
+}
+
+priv fn put(dir: str, rel: str, text: str) needs { std.sys.Fs } fails { Fault } {
+    ccsync.disk.put(std.path.join(dir, rel), std.bytes.of_str(text))?
+}
+
+priv fn text(dir: str, rel: str) -> str needs { std.sys.Fs } fails { Fault } { ccsync.disk.read_text(std.path.join(dir, rel))? }
+
+priv fn message(r: std.Result<(), Fault>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(e) => e.msg.clone(),
+    }
+}
+
+priv fn config() -> ccsync.config.Config fails { Fault } { ccsync.config.parse("", "test")? }
+
+priv fn snap(p: ccsync.paths.Places) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { Fault } {
+    let _ = ccsync.snapshot.build(p, config()?, p.staging(), ccsync.snapshot.Options {})?
+}
+
+priv fn apply(p: ccsync.paths.Places, staging: str, yes: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { Fault } {
+    let _ = ccsync.restore.run(p, config()?, staging, ccsync.restore.Options { yes })?
+}
+
+test "snapshot then restore on another home" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let a = seed(t.path())?
+        snap(a)?
+        let names: Vec<str> = []
+        for f in ccsync.manifest.read(a.staging())?.files { names.push(f.rel_path.clone()) }
+        assert names.len() == 4
+        assert names.contains("mcp-servers.json") && names.contains("skills/a/SKILL.md")
+
+        let b = ccsync.paths.Places.at(t.join("bob")?)
+        put(b.claude, "settings.json", "{\"theme\":\"dark\"}")?
+        ccsync.disk.make_dir(b.own)?
+        ccsync.disk.copy_tree(a.staging(), b.staging())?
+        let r = ccsync.restore.run(b, config()?, b.staging(), ccsync.restore.Options { yes: true })?
+        assert r.files.len() == 3
+        assert r.mcp_servers == 1
+        let session = "projects/${ccsync.paths.encode_path("${b.home}/my-app")}/s.jsonl"
+        assert text(b.claude, session)? == "{\"cwd\":\"${b.home}/my-app\",\"k\":\"[REDACTED:ccsync]\"}\n"
+        let merged = ccsync.json.parse(text(b.claude, "settings.json")?, "t")?
+        assert merged.get_str("theme") == .Some("dark") && merged.get_str("model") == .Some("m")
+        assert text(r.backup ?? "", "settings.json")? == "{\"theme\":\"dark\"}"
+        // The source transcript still has its secret: only the staged copy is rewritten.
+        assert text(a.claude, "projects/${ccsync.paths.encode_path("${a.home}/my-app")}/s.jsonl")?.contains("a1B2a1B2")
+    }
+}
+
+test "new commands need approval" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let a = seed(t.path())?
+        snap(a)?
+        let b = ccsync.paths.Places.at(t.join("bob")?)
+        assert message(try { apply(b, a.staging(), false)? }).contains("non-interactively")
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.feed_text("n\n")
+        assert message(try { apply(b, a.staging(), false)? }).contains("not accepted")
+        assert !ccsync.disk.exists(b.claude)
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("mcp fs: npx")
+
+        std.sys.Stdio.Capture.feed_text("y\n")
+        apply(b, a.staging(), false)?
+        // Everything is known now, so a second restore has nothing to ask.
+        std.sys.Stdio.Capture.set_tty(false)
+        apply(b, a.staging(), false)?
+    }
+}
+
+test "damaged snapshots are refused before anything changes" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let a = seed(t.path())?
+        let data = std.path.join(a.staging(), "data")
+
+        snap(a)?
+        put(data, "settings.json", "{}")?
+        assert message(try { apply(a, a.staging(), true)? }).contains("does not match")
+        snap(a)?
+        put(data, "extra", "x")?
+        assert message(try { apply(a, a.staging(), true)? }).contains("not listed")
+        snap(a)?
+        ccsync.disk.remove_tree(std.path.join(data, "settings.json"))?
+        assert message(try { apply(a, a.staging(), true)? }).contains("missing from data/")
+        snap(a)?
+        std.sys.Fs.symlink("/etc/hostname", std.path.join(data, "link"))?
+        assert message(try { apply(a, a.staging(), true)? }).contains("not a regular file")
+        snap(a)?
+        let m = ccsync.manifest.read(a.staging())?
+        m.files[0].rel_path = "../out"
+        m.write(a.staging())?
+        assert message(try { apply(a, a.staging(), true)? }).contains("unsafe path")
+    }
+}
+
+test "credentials are blocked in both directions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let a = seed(t.path())?
+        snap(a)?
+        let before = text(a.staging(), "manifest.json")?
+        put(a.claude, "skills/.credentials.json", "{}")?
+        assert message(try { snap(a)? }).contains("refusing to include credential file: skills/.credentials.json")
+        // The failed snapshot left the good one in place.
+        assert text(a.staging(), "manifest.json")? == before
+
+        put(a.staging(), "data/.credentials.json", "theirs")?
+        let m = ccsync.manifest.read(a.staging())?
+        m.files.push(ccsync.manifest.FileEntry {
+            rel_path: ".credentials.json",
+            sha256: ccsync.disk.sha256_hex(std.bytes.of_str("theirs")),
+            size: 6,
+        })
+        m.write(a.staging())?
+        put(a.claude, ".credentials.json", "mine")?
+        let _ = ccsync.restore.run(a, config()?, a.staging(), ccsync.restore.Options { yes: true })?
+        assert text(a.claude, ".credentials.json")? == "mine"
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("refusing to restore credential file")
+    }
+}
+
+test "a secret in a config stops the snapshot" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let a = seed(t.path())?
+        put(a.claude, "skills/a/.env", "X=sk-${"a1B2".repeat(8)}")?
+        let e = message(try { snap(a)? })
+        assert e.contains("potential secret detected in skills/a/.env")
+        assert !e.contains("a1B2a1B2")
+        let _ = ccsync.snapshot.build(a, config()?, a.staging(), ccsync.snapshot.Options { allow_secrets: true })?
+    }
+}
+
+test "links are never followed, even as an include root" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let a = seed(t.path())?
+        put(t.path(), "dots/x.md", "x")?
+        std.sys.Fs.symlink(t.join("dots")?, std.path.join(a.claude, "agents"))?
+        std.sys.Fs.symlink("/etc/hostname", std.path.join(a.claude, "skills/h"))?
+        let plan = ccsync.snapshot.plan(a, config()?)?
+        assert plan.symlinks == ["agents", "skills/h"]
+        for f in ccsync.snapshot.build(a, config()?, a.staging(), ccsync.snapshot.Options {})?.files {
+            assert !f.rel_path.starts_with("agents")
+        }
+
+        // The other way: a restore doesn't write into the linked directory.
+        let b = ccsync.paths.Places.at(t.join("bob")?)
+        ccsync.disk.make_dir(b.claude)?
+        std.sys.Fs.symlink(t.join("dots")?, std.path.join(b.claude, "skills"))?
+        let r = ccsync.restore.run(b, config()?, a.staging(), ccsync.restore.Options { yes: true })?
+        assert !r.files.contains("skills/a/SKILL.md")
+        assert !ccsync.disk.exists(t.join("dots/a")?)
+        assert ccsync.disk.kind_at(std.path.join(r.backup ?? "", "skills")) is .Some(.Symlink)
+    }
+}
+
+test "an include that leaves the claude dir is refused" {
+    provide { std.sys.Host } {
+        let p = ccsync.paths.Places.at("/nonexistent")
+        for entry in ["../.claude.json", "/etc", "a/./b"] {
+            let c = config()?
+            c.include = [entry.clone()]
+            assert (try ccsync.snapshot.plan(p, c)).is_err()
+        }
+    }
+}
+
+test "replacing a file keeps its mode and its link" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let real = t.join("real")?
+        let link = t.join("link")?
+        std.sys.Fs.write(real, [1u8])?
+        std.sys.Fs.symlink(real, link)?
+        ccsync.disk.replace(link, [2u8])?
+        assert ccsync.disk.kind_at(link) is .Some(.Symlink)
+        assert ccsync.disk.read(real)? == [2u8]
+        assert (std.sys.Fs.lstat(real)?.mode & 511) == 384
+    }
+}
+
+test "tools this version cannot capture stop the snapshot" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let a = seed(t.path())?
+        let c = ccsync.config.parse("[codex]\nenabled = true", "h")?
+        assert message(try { let _ = ccsync.snapshot.build(a, c, a.staging(), ccsync.snapshot.Options {})? }).contains("[codex]")
+    }
+}

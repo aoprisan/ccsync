@@ -1,0 +1,177 @@
+/// Filesystem access with ccsync's error messages. Everything goes through `std.sys.Fs`, so
+/// tests can swap the host for a scratch directory or `MemFs`.
+namespace ccsync.disk
+
+pub fn io_fault(doing: str, path: str, kind: std.sys.IoKind) -> ccsync.Fault {
+    ccsync.fault("$doing $path: ${kind.message()}")
+}
+
+pub fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ccsync.Fault } {
+    std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail io_fault("reading", path, kind) }
+}
+
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { ccsync.Fault } {
+    let bytes = read(path)?
+    std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail ccsync.fault("reading $path: not valid UTF-8") }
+}
+
+/// Creates or truncates `path` and writes `bytes`, making parent directories. Used for ccsync's
+/// own trees (staging, repo cache, apply set) and fresh files, where a torn write is recoverable;
+/// `std.sys.Fs.write` would fsync every one of thousands of transcripts.
+pub fn put(path: str, bytes: [u8]) needs { std.sys.Fs } fails { ccsync.Fault } {
+    make_parent(path)?
+    try {
+        let fd = std.sys.Fs.open(path, .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_fault("writing", path, kind)
+    }
+}
+
+/// Atomically replaces a file the user cares about, keeping its mode (new files are private).
+/// `std.sys.Fs.write_atomic` would not do: it publishes 0644, and `~/.claude.json` holds tokens.
+/// A symlinked file is replaced at its target, so the link itself survives.
+pub fn replace(path: str, bytes: [u8]) needs { std.sys.Fs } fails { ccsync.Fault } {
+    make_parent(path)?
+    try {
+        let real = if exists(path) { std.sys.Fs.resolve(path)? } else { path.clone() }
+        std.sys.Fs.write(real, bytes.to_vec())?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_fault("writing", path, kind)
+    }
+}
+
+pub fn make_dir(path: str) needs { std.sys.Fs } fails { ccsync.Fault } {
+    std.sys.Fs.make_dir_all(path) catch { std.sys.IoError { kind, .. } => fail io_fault("creating", path, kind) }
+}
+
+pub fn make_parent(path: str) needs { std.sys.Fs } fails { ccsync.Fault } {
+    if std.path.parent_view(path) is .Some(dir) && dir.len() > 0 { make_dir(dir)? }
+}
+
+pub fn remove_tree(path: str) needs { std.sys.Fs } fails { ccsync.Fault } {
+    std.sys.Fs.remove_tree(path) catch { std.sys.IoError { kind, .. } => fail io_fault("removing", path, kind) }
+}
+
+pub fn rename(from: str, to: str) needs { std.sys.Fs } fails { ccsync.Fault } {
+    std.sys.Fs.rename(from, to) catch { std.sys.IoError { kind, .. } => fail io_fault("renaming $from to", to, kind) }
+}
+
+/// The entry at `path` itself, never what a symlink points to; `.None` when nothing is there.
+pub fn kind_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => .Some(st.kind),
+        .Err(_) => .None,
+    }
+}
+
+/// Follows symlinks, so a dangling link does not exist.
+pub fn exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok()
+}
+
+/// Follows symlinks: a link to a directory is one.
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) {
+        .Ok(st) => st.kind is .Dir,
+        .Err(_) => false,
+    }
+}
+
+/// Entries of `dir`, by name. `std.sys.Fs.list` drops names that aren't UTF-8 without a word; a
+/// backup must not, so such a name is an error here.
+pub fn list(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { ccsync.Fault } {
+    let found = std.sys.Fs.list_lossless(dir) catch { std.sys.IoError { kind, .. } => fail io_fault("listing", dir, kind) }
+    if found.invalid.len() > 0 {
+        let shown = std.text.from_utf8_lossy(found.invalid[0])
+        fail ccsync.fault("$dir holds a file name that is not valid UTF-8 ($shown); rename or exclude it")
+    }
+    found.entries
+}
+
+/// One file or symlink below a walked root; `rel` uses `/` and has no leading slash.
+pub struct Node {
+    pub rel: str
+    pub kind: std.sys.FileKind
+}
+
+/// Everything below `root` (directories before their contents, sorted by path component),
+/// without following any symlink underneath it. `skip_git` leaves out nested `.git` entries.
+pub fn walk(root: str, skip_git: bool = false) -> Vec<Node> needs { std.sys.Fs } fails { ccsync.Fault } {
+    let out: Vec<Node> = []
+    walk_into(root, "", skip_git, mut out)?
+    out
+}
+
+priv fn walk_into(root: str, rel: str, skip_git: bool, mut out: Vec<Node>) needs { std.sys.Fs } fails { ccsync.Fault } {
+    let dir = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
+    for entry in list(dir)? {
+        if skip_git && entry.name == ".git" { continue }
+        let child = if rel.is_empty() { entry.name.clone() } else { "$rel/${entry.name}" }
+        out.push(Node { rel: child.clone(), kind: entry.kind })
+        if entry.kind is .Dir { walk_into(root, child, skip_git, mut out)? }
+    }
+}
+
+/// Copies `src` (a directory) to `dst`, recreating symlinks as links rather than following or
+/// dropping them, and keeping file modes.
+pub fn copy_tree(src: str, dst: str) needs { std.sys.Fs } fails { ccsync.Fault } {
+    make_dir(dst)?
+    for node in walk(src)? {
+        let from = std.path.join(src, node.rel)
+        let to = std.path.join(dst, node.rel)
+        match node.kind {
+            .Dir => make_dir(to)?,
+            .File => copy_file(from, to)?,
+            .Symlink => {
+                try {
+                    std.sys.Fs.symlink(std.sys.Fs.read_link(from)?, to)?
+                } catch {
+                    std.sys.IoError { kind, .. } => fail io_fault("recreating symlink", to, kind)
+                }
+            }
+            .Other => {}
+        }
+    }
+}
+
+pub fn copy_file(from: str, to: str) needs { std.sys.Fs } fails { ccsync.Fault } {
+    make_parent(to)?
+    let _ = std.sys.Fs.copy_file(from, to) catch { std.sys.IoError { kind, .. } => fail io_fault("copying $from to", to, kind) }
+}
+
+/// True when `rel` is a relative path of plain names: nothing absolute, empty, `.` or `..`.
+pub fn is_plain(rel: str) -> bool {
+    if rel.is_empty() || rel.contains("\\") || rel.contains("\0") { return false }
+    for part in rel.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+/// The shortest leading part of `rel` that is a symlink below `root`. `root` itself may be one: a
+/// linked `~/.claude` is the user's choice of location.
+pub fn symlink_on_path(root: str, rel: str) -> Option<str> needs { std.sys.Fs } {
+    let at = ""
+    for part in rel.split("/") {
+        at = if at.is_empty() { part.clone() } else { "$at/$part" }
+        match kind_at(std.path.join(root, at)) {
+            .Some(.Symlink) => return .Some(at),
+            .Some(_) => {}
+            // Nothing is here, so nothing below can be a link.
+            .None => return .None,
+        }
+    }
+    .None
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(bytes)
+    let sum: [u8; 32] = [0; 32]
+    h.finish_into_wipe(mut sum)
+    let out: Vec<u8> = []
+    for b in sum { out.push(b) }
+    std.text.to_hex(out)
+}

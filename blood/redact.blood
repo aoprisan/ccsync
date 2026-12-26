@@ -1,0 +1,117 @@
+/// Secret detection: a best-effort guard against a literal API key in a config file, and the
+/// hard block on credential files. The patterns are the Rust ccsync's, in the same order.
+namespace ccsync.redact
+
+pub const MARKER: str = "[REDACTED:ccsync]"
+
+/// Credential files, never captured or restored whatever the config says. `.claude.json` holds
+/// OAuth tokens and trust decisions; only its `mcpServers` are ever extracted.
+pub fn is_credential(name: str) -> bool { name == ".credentials.json" || name == ".claude.json" }
+
+pub struct Scanner { priv pats: Vec<regex.Matcher> }
+
+pub struct Redacted {
+    pub text: str
+    pub spans: u64
+}
+
+pub fn Scanner.new() -> Scanner fails { ccsync.Fault } {
+    let sources: Vec<str> = [
+        // Anthropic / OpenAI style keys.
+        r"sk-[A-Za-z0-9_-]{16,}",
+        // GitHub tokens.
+        r"gh[pousr]_[A-Za-z0-9]{20,}",
+        // AWS access key id.
+        r"AKIA[0-9A-Z]{16}",
+        // Slack tokens.
+        r"xox[baprs]-[A-Za-z0-9-]{10,}",
+        // Google API keys.
+        r"AIza[0-9A-Za-z_-]{35}",
+        // PEM private keys: through the END marker on the same line, else everything that can be
+        // key body (including JSONL's literal `\n` escapes) up to the closing JSON quote.
+        r#"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:.*?-----END [A-Z ]*PRIVATE KEY-----|(?:[A-Za-z0-9+/=\t \r:,._-]|\\[nrt])*)"#,
+        // JWTs.
+        r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
+        // A long value assigned to something named like a secret, also when JSON-escaped.
+        r#"(?i)(api[_-]?key|secret|token|password)\\?["']?\s*[:=]\s*\\?["']?[A-Za-z0-9/_+\-]{24,}"#,
+    ]
+    let pats: Vec<regex.Matcher> = []
+    for s in sources {
+        let m = regex.Matcher.compile(s, regex.CompileOptions {}) catch {
+            regex.Refused { why, .. } => fail ccsync.fault("secret pattern refused: $why")
+        }
+        pats.push(m)
+    }
+    Scanner { pats }
+}
+
+/// A short hint for the first match, never echoing more than its first eight characters.
+pub fn Scanner.scan(s: Scanner, text: str) -> Option<str> {
+    for m in s.pats {
+        if regex.find(m, text) is .Some(hit) {
+            let end = text.floor_char_boundary(std.num.min(hit.lo + 8, hit.hi))
+            let shown = text[hit.lo..end]
+            return .Some("matched pattern near \"$shown…\"")
+        }
+    }
+    .None
+}
+
+/// `text` with every secret-shaped span replaced by [[MARKER]]; `.None` when nothing matched.
+pub fn Scanner.redact(s: Scanner, text: str) -> Option<Redacted> {
+    let spans: Vec<regex.Span> = []
+    for m in s.pats {
+        let hits = regex.find_all(m, text)
+        for i in 0..hits.len() { spans.push(hits[i]) }
+    }
+    if spans.is_empty() { return .None }
+    spans.sort_by { a, b => a.lo.cmp(b.lo) }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let bytes = std.bytes.of_str(text)
+    let count: u64 = 0
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < spans.len() {
+        let lo = spans[i].lo
+        let hi = spans[i].hi
+        i += 1
+        // Spans from different patterns can overlap or touch: one marker for the lot.
+        while i < spans.len() && spans[i].lo <= hi {
+            hi = std.num.max(hi, spans[i].hi)
+            i += 1
+        }
+        out.push_bytes(bytes.view_of()[at..lo])
+        out.push_str(MARKER)
+        at = hi
+        count += 1
+    }
+    out.push_bytes(bytes.view_of()[at..])
+    .Some(Redacted { text: std.text.from_utf8_lossy(out), spans: count })
+}
+
+/// True for text configs that must be scanned: by extension, or a dotenv file by name.
+pub fn is_scanned(rel: str) -> bool {
+    let name = lower(leaf(rel))
+    if name == ".env" || name.starts_with(".env.") { return true }
+    let e = extension(name)
+    e == "json" || e == "toml" || e == "md" || e == "yaml" || e == "yml" || e == "env"
+}
+
+pub fn is_transcript(rel: str) -> bool { extension(lower(leaf(rel))) == "jsonl" }
+
+pub fn leaf(rel: str) -> str {
+    let at = std.text.rfind(rel, "/") catch { NotFound { .. } => return rel.clone() }
+    rel[at + 1..]
+}
+
+/// The part after the last dot, unless that dot starts the name.
+priv fn extension(name: str) -> str {
+    let at = std.text.rfind(name, ".") catch { NotFound { .. } => return "" }
+    if at == 0 { "" } else { name[at + 1..].clone() }
+}
+
+priv fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { out.push_byte(std.text.ascii_lower(s.byte(i))) }
+    std.text.from_utf8_lossy(out)
+}
