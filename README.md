@@ -1,5 +1,7 @@
 # ccsync
 
+[![Verified on Blood 0.0.25](https://awesome-blood.pages.dev/badges/aoprisan/ccsync.svg)](https://awesome-blood.pages.dev/projects/aoprisan/ccsync)
+
 Sync and back up your **Claude Code** settings, sessions, and memory across
 machines.
 
