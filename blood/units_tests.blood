@@ -189,3 +189,12 @@ test "sizes" {
     assert human_size(2048) == "2.0 KiB"
     assert human_size(5 * 1024 * 1024) == "5.0 MiB"
 }
+
+test "JSON with comments, and nothing ambiguous" {
+    let v = ccsync.json.parse_commented("// top\r\n{ /* a **/ \"a\": [1, 2, /* x */ ], // b\n \"u//rl\": \"http://x/*y*/,]\\\"//\", }\n// end", "x")?
+    assert v.compact() == "{\"a\":[1,2],\"u//rl\":\"http://x/*y*/,]\\\"//\"}"
+    // Another reader could end the comments in the last two early, and see a hook.
+    for bad in ["", "{", "{} /* open", "{} /", "{\"a\": 1,, }", "{\"a\": 1/2}", "{\"a\": 1 /**/ 2}", "{},", "{ // x\r \"hooks\": {}\n}", "{ // x\u{2028} \"hooks\": {}\n}"] {
+        assert (try ccsync.json.parse_commented(bad, "x")).is_err()
+    }
+}

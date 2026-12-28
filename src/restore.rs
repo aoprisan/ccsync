@@ -408,7 +408,7 @@ fn incoming_new_hooks(
     data_root: &Path,
     claude_dir: &Path,
 ) -> Result<std::collections::BTreeSet<String>> {
-    let incoming = executable_settings_in(&data_root.join("settings.json"))?;
+    let incoming = incoming_settings_in(&data_root.join("settings.json"))?;
     if incoming.is_empty() {
         return Ok(incoming);
     }
@@ -474,6 +474,21 @@ pub(crate) fn executable_settings_in(
         }
     }
     Ok(out)
+}
+
+/// [`executable_settings_in`] for a settings.json from elsewhere. One that
+/// doesn't parse can't be vetted, and Claude Code may read more of it than we
+/// do, so it is refused.
+pub(crate) fn incoming_settings_in(settings: &Path) -> Result<std::collections::BTreeSet<String>> {
+    if is_unreadable(settings)? {
+        anyhow::bail!("the incoming settings.json is not valid JSON, so what it runs is unknown");
+    }
+    executable_settings_in(settings)
+}
+
+/// Whether a settings.json is there but doesn't parse.
+pub(crate) fn is_unreadable(settings: &Path) -> Result<bool> {
+    Ok(settings.exists() && read_settings(settings)?.is_none())
 }
 
 /// The parsed settings.json, or `None` when absent or unparseable.
@@ -583,10 +598,14 @@ fn verify_integrity(data_root: &Path, manifest: &Manifest) -> Result<()> {
 /// merged result back to `existing`. Objects merge key-by-key, scalar arrays
 /// union, everything else from `incoming` wins.
 fn merge_json_file(incoming: &Path, existing: &Path) -> Result<()> {
-    let inc: serde_json::Value = serde_json::from_str(&fs::read_to_string(incoming)?)
-        .with_context(|| format!("parsing {}", incoming.display()))?;
-    let mut base: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(existing)?).unwrap_or(serde_json::Value::Null);
+    let read = |path: &Path| crate::jsonc::parse(&String::from_utf8_lossy(&fs::read(path).ok()?));
+    // With nothing to merge, the snapshot's file replaces the local one like
+    // any other. Stopping here would leave the restore half done; the command
+    // gate has already asked about a config that can't be read.
+    let (Some(inc), Some(mut base)) = (read(incoming), read(existing)) else {
+        fs::copy(incoming, existing).with_context(|| format!("writing {}", existing.display()))?;
+        return Ok(());
+    };
     merge_value(&mut base, inc);
     fs::write(existing, serde_json::to_string_pretty(&base)?)?;
     Ok(())
@@ -1195,6 +1214,20 @@ mod tests {
     }
 
     #[test]
+    fn refuses_an_incoming_settings_file_it_cannot_vet() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, claude) = (tmp.path().join("data"), tmp.path().join("claude"));
+        write(&data.join("settings.json"), "{ // c\n \"hooks\": {} }");
+        // Being just as broken here vouches for nothing.
+        write(&claude.join("settings.json"), "{ // c");
+        let err = incoming_new_hooks(&data, &claude).unwrap_err();
+        assert!(err.to_string().contains("not valid JSON"), "{err:#}");
+        // A broken local file is no reason to stop.
+        write(&data.join("settings.json"), "{\"apiKeyHelper\": \"x\"}");
+        assert_eq!(incoming_new_hooks(&data, &claude).unwrap().len(), 1);
+    }
+
+    #[test]
     fn refuses_new_hooks_non_interactively() {
         let tmp = tempfile::tempdir().unwrap();
         let staging = tmp.path().join("staging");
@@ -1261,6 +1294,22 @@ mod tests {
             tools: Vec::new(),
         };
         run(&claude, &staging, &Config::default(), &opts).unwrap();
+    }
+
+    #[test]
+    fn merge_reads_comments_and_copies_what_it_cannot_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (inc, mine) = (tmp.path().join("inc.json"), tmp.path().join("mine.json"));
+        write(&inc, "{ // theirs\n \"a\": 1, }");
+        write(&mine, "{ /* mine */ \"a\": 0, \"b\": 2 }");
+        merge_json_file(&inc, &mine).unwrap();
+        let got: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&mine).unwrap()).unwrap();
+        assert_eq!(got, serde_json::json!({"a": 1, "b": 2}));
+
+        write(&inc, "not json");
+        merge_json_file(&inc, &mine).unwrap();
+        assert_eq!(fs::read_to_string(&mine).unwrap(), "not json");
     }
 
     #[test]

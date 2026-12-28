@@ -12,7 +12,8 @@ hard problems it solves — and the invariants you must not break — are:
    block* in the capture path (`redact::is_credential_file`), independent of
    config, and also enforced when copying into profile stores. Other tools'
    credential files (`tools::Tool::credential_files`: Codex `auth.json`,
-   Copilot `config.json`) are hard-blocked the same way, both directions. `~/.claude.json`
+   Copilot `config.json`; and `credential_dirs`) are hard-blocked the same
+   way, both directions. `~/.claude.json`
    is never synced wholesale (OAuth tokens, trust decisions); only its
    `mcpServers` are extracted.
 2. **Best-effort secret scanning.** Text configs are regex-scanned before
@@ -177,6 +178,9 @@ snapshot ──> (git push | archive create) ──> [transport] ──> (git pu
   detached with an atomically-claimed pidfile, and stop/status verify the PID
   is really a ccsync process before trusting it. Pure orchestration over
   `snapshot`/`git`/`archive` — keep transport logic out of here.
+- **`jsonc.rs`** — JSON with comments, for Copilot's `settings.json`. The
+  executables gate relies on it, so it refuses what readers could take
+  differently, and the gate asks about any config it can't parse.
 - **`tools.rs`** — opt-in Codex CLI (`$CODEX_HOME`) and Copilot CLI
   (`$COPILOT_HOME`) support. Each home is captured under a reserved
   `ccsync-codex/` / `ccsync-copilot/` component (like `ccsync-profiles/`) and

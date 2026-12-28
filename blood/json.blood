@@ -44,6 +44,82 @@ pub fn parse(text: str, label: str) -> Json fails { ccsync.Fault } {
     of_value(v)
 }
 
+/// Parses JSON, or else JSON with comments and trailing commas, the format of Copilot's
+/// `settings.json`. Refuses anything a more lenient reader could take differently: what is parsed
+/// here decides which commands the user is asked about, so it must not hide one the tool would see.
+pub fn parse_commented(text: str, label: str) -> Json fails { ccsync.Fault } {
+    parse(text, label) catch {
+        ccsync.Fault { .. } => {
+            let plain = strip(text) ?? { fail ccsync.fault("parsing $label: not JSON, with or without comments") }
+            parse(plain, label)?
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum At { Code, Str, Escape, Slash, Line, Return, Block, Star }
+
+/// `text` without comments and trailing commas.
+priv fn strip(text: str) -> Option<str> {
+    let out = ""
+    let at: At = .Code
+    // A comma waits here until it is clear that no bracket follows.
+    let comma = false
+    for c in text.chars() {
+        match at {
+            .Code => {
+                if c == '/' {
+                    at = .Slash
+                } else if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+                    out.push_scalar(c)
+                } else {
+                    if comma && c != '}' && c != ']' { out.push(",") }
+                    comma = c == ','
+                    if !comma { out.push_scalar(c) }
+                    if c == '"' { at = .Str }
+                }
+            }
+            .Str => {
+                out.push_scalar(c)
+                if c == '\\' { at = .Escape } else if c == '"' { at = .Code }
+            }
+            .Escape => {
+                out.push_scalar(c)
+                at = .Str
+            }
+            .Slash => {
+                if c == '/' { at = .Line } else if c == '*' { at = .Block } else { return .None }
+            }
+            .Line => {
+                // Readers disagree on whether U+2028, U+2029 and a lone return end a comment.
+                if c == 8232 || c == 8233 { return .None }
+                if c == '\n' {
+                    out.push("\n")
+                    at = .Code
+                } else if c == '\r' {
+                    at = .Return
+                }
+            }
+            .Return => {
+                if c != '\n' { return .None }
+                out.push("\n")
+                at = .Code
+            }
+            .Block => { if c == '*' { at = .Star } }
+            .Star => {
+                if c == '/' {
+                    out.push(" ")
+                    at = .Code
+                } else if c != '*' {
+                    at = .Block
+                }
+            }
+        }
+    }
+    if comma { out.push(",") }
+    if at == .Code || at == .Line { .Some(out) } else { .None }
+}
+
 priv fn of_value(v: std.json.Value) -> Json {
     match v {
         .Null => null(),

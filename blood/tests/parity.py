@@ -266,6 +266,47 @@ for args in (("pull", "--remote", "ext::sh -c touch% pwned"), ("pull", "--remote
     out = run(BLOOD, bad, *args, ok=False)
     check(f"{args[-1]!r} is refused", not (bad / "pwned").exists(), out)
 
+# Copilot's settings may have comments, and must neither hide a command nor stop a restore.
+for tool in (RUST, BLOOD):
+    name = Path(tool).parent.name
+    a, b = ROOT / f"jsonc/{name}/a", ROOT / f"jsonc/{name}/b"
+    for h in (a, b):
+        write(h / ".claude/CLAUDE.md", h.name)
+        write(cfg(h) / "config.toml", "[copilot]\nenabled = true\n")
+
+    def move(settings):
+        write(a / ".copilot/settings.json", settings)
+        run(tool, a, "snapshot")
+        shutil.rmtree(cfg(b) / "staging", ignore_errors=True)
+        shutil.copytree(cfg(a) / "staging", cfg(b) / "staging")
+
+    for text, why in (('{ // c\n "hooks": {"s": [{"bash": "touch pwned"}]}, }', "bash: touch pwned"),
+                      ('{ // c\r "hooks": {"s": [{"bash": "touch pwned"}]}\n}', "could not be parsed")):
+        move(text)
+        out = run(tool, b, "restore", ok=False)
+        check(f"{name}: asks about commands behind a comment", why in out and not (b / ".copilot").exists()
+              and (b / ".claude/CLAUDE.md").read_text() == "b", out)
+    write(a / ".claude/settings.json", '{ // c\n "apiKeyHelper": "touch pwned" }')
+    move("{}")
+    out = run(tool, b, "restore", ok=False)
+    check(f"{name}: refuses Claude settings it can't vet", "incoming settings.json" in out and not (b / ".claude/settings.json").exists(), out)
+    (a / ".claude/settings.json").unlink()
+    write(b / ".copilot/settings.json", '{ "mine": 1, /* c */ "theme": "light" }')
+    move('{\n  // c\n  "theme": "dark",\n}\n')
+    run(tool, b, "restore")
+    got = (b / ".copilot/settings.json").read_text()
+    check(f"{name}: merges settings with comments", json.loads(got) == {"mine": 1, "theme": "dark"}, got)
+    for d in ("mcp-secrets", "mcp-oauth-config"):
+        write(a / ".copilot" / d / "x", "opaque")
+    check(f"{name}: leaves Copilot's secrets out", "mcp-" not in run(tool, a, "status"))
+    write(cfg(a) / "config.toml", '[copilot]\nenabled = true\ninclude = ["mcp-secrets"]\n')
+    out = run(tool, a, "snapshot", ok=False)
+    check(f"{name}: stops when told to include them", "mcp-secrets/x" in out, out)
+    m = cfg(b) / "staging/manifest.json"
+    m.write_text(json.dumps({**json.loads(m.read_text()), "manifest_version": 2}))
+    out = run(tool, b, "restore", "--yes", ok=False)
+    check(f"{name}: refuses a newer snapshot format", "has version 2; this ccsync reads up to 1" in out, out)
+
 # Stands in for the service manager, so that nothing here registers a real service.
 FAKE = ROOT / "fake"
 write(FAKE / "systemctl", '#!/bin/sh\necho "$@" >> "$HOME/systemctl.log"\ncase "$*" in *status*) echo "it is fine";; esac\n')

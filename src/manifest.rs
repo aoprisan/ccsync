@@ -87,14 +87,34 @@ impl Manifest {
 
     pub fn read_from(dir: &Path) -> anyhow::Result<Self> {
         let path = dir.join(MANIFEST_NAME);
-        let json = std::fs::read_to_string(path)?;
-        Ok(serde_json::from_str(&json)?)
+        let json = std::fs::read_to_string(&path)?;
+        let m: Manifest = serde_json::from_str(&json)?;
+        // A newer format could mean something else by the same fields.
+        if m.manifest_version > Self::current_version() {
+            anyhow::bail!(
+                "{} has version {}; this ccsync reads up to {}",
+                path.display(),
+                m.manifest_version,
+                Self::current_version()
+            );
+        }
+        Ok(m)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refuses_a_newer_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut m = Manifest::new("h".into(), "/h".into());
+        m.manifest_version = Manifest::current_version() + 1;
+        m.write_to(tmp.path()).unwrap();
+        let err = Manifest::read_from(tmp.path()).unwrap_err().to_string();
+        assert!(err.contains("has version 2"), "{err}");
+    }
 
     #[test]
     fn manifest_roundtrips_through_json() {

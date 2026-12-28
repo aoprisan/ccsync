@@ -339,9 +339,10 @@ enabled = true
 |---|---|---|
 | **Synced** | `config.toml`, `AGENTS.md`, `AGENTS.override.md`, `prompts/`, `skills/`, `agents/`, `rules/`, `hooks.json` | `settings.json`, `mcp-config.json`, `lsp-config.json`, `copilot-instructions.md`, `instructions/`, `agents/`, `skills/`, `hooks/` |
 | **Sessions** (gated by `include_sessions`) | `sessions/`, `archived_sessions/`, `history.jsonl` | `session-state/`, `history-session-state/` |
-| **Never synced** | `auth.json` (hard-blocked), logs, `*.sqlite` databases, `shell_snapshots/`, plugin cache, sandbox state | `config.json` (auth/app state, hard-blocked), `permissions-config.json`, `command-history-state.json`, `logs/`, `pkg/` |
+| **Never synced** | `auth.json` (hard-blocked), logs, `*.sqlite` databases, `shell_snapshots/`, plugin cache, sandbox state | `config.json` (auth/app state), `mcp-oauth-config/` and `mcp-secrets/` (all hard-blocked), `permissions-config.json`, `command-history-state.json`, `logs/`, `pkg/` |
 
-- **Credentials** (`auth.json`, Copilot's `config.json`) are blocked in both
+- **Credentials** (`auth.json`, Copilot's `config.json`, `mcp-oauth-config/`
+  and `mcp-secrets/`) are blocked in both
   directions regardless of `include`/`exclude`, like `.credentials.json`.
 - **Trust stays local.** Codex's per-path `[projects."<path>"]` trust table is
   stripped from the staged `config.toml` (your file is untouched), and on

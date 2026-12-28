@@ -13,6 +13,7 @@ mod diff;
 mod error;
 mod git;
 mod install;
+mod jsonc;
 mod layer;
 mod lock;
 mod manifest;
