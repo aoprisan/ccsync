@@ -196,3 +196,17 @@ test "a pidfile is claimed once, and a stale one is cleared" {
         }
     }
 }
+
+test "a stored settings.json that can't be read is always asked about" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = seed(t.path())?
+        let c = config()?
+        let _ = ccsync.profile.create(p, c, "x", "", false)?
+        put(ccsync.profile.data_of(p, "x"), "settings.json", "{ // c\n \"apiKeyHelper\": \"evil\" }")?
+        // The live file being broken as well vouches for nothing.
+        put(p.claude, "settings.json", "{ // c")?
+        assert ccsync.profile.unvetted(p, c, "x")?.len() == 1
+    }
+}

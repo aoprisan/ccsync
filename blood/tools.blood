@@ -43,11 +43,15 @@ pub fn of_component(top: str) -> Option<Tool> {
 
 /// The credential file below the tool's home. Never captured or restored, whatever the config
 /// says: Codex keeps its API key or OAuth tokens in `auth.json`, and Copilot its signed-in users
-/// (in plain text when there is no keychain) in `config.json`.
+/// (in plain text when there is no keychain) in `config.json`, and MCP tokens and secrets in two
+/// directories.
 pub fn Tool.is_credential(t: Tool, inner: str) -> bool {
-    inner == match t {
-        .Codex => "auth.json",
-        .Copilot => "config.json",
+    match t {
+        .Codex => inner == "auth.json",
+        .Copilot => {
+            let top = ccsync.restore.top_of(inner)
+            inner == "config.json" || top == "mcp-oauth-config" || top == "mcp-secrets"
+        }
     }
 }
 
@@ -72,7 +76,7 @@ pub fn Tool.default_exclude(t: Tool) -> Vec<str> {
             "tmp", "models_cache.json", "version.json", "installation_id", ".sandbox", ".sandbox-bin",
             ".sandbox-secrets",
         ],
-        .Copilot => ["config.json", "permissions-config.json", "command-history-state.json", "logs", "pkg"],
+        .Copilot => ["config.json", "mcp-oauth-config", "mcp-secrets", "permissions-config.json", "command-history-state.json", "logs", "pkg"],
     }
 }
 
@@ -157,7 +161,7 @@ priv fn executable_configs(t: Tool) -> Vec<str> {
 
 priv fn parse_doc(path: str) -> ccsync.json.Json needs { std.sys.Fs } fails { ccsync.Fault } {
     let source = ccsync.disk.read_text(path)?
-    if path.ends_with(".toml") { ccsync.tomldoc.parse(source, path)? } else { ccsync.json.parse(source, path)? }
+    if path.ends_with(".toml") { ccsync.tomldoc.parse(source, path)? } else { ccsync.json.parse_commented(source, path)? }
 }
 
 priv fn plain(v: ccsync.json.Json) -> str { if v.tag == .Str { v.text.clone() } else { v.compact() } }

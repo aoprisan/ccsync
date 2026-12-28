@@ -168,14 +168,16 @@ priv fn set_trusted(p: ccsync.paths.Places, name: str, entries: Vec<str>) needs 
     ccsync.disk.replace(std.path.join(p.profiles(), "trusted.json"), std.bytes.of_str(all.pretty()))?
 }
 
+/// Stands for all that a settings.json which doesn't parse might run.
+const UNREADABLE: str = "settings.json: could not be parsed, so what it runs is unknown"
+
 /// Everything a settings.json and an MCP document make Claude Code run, sorted.
 priv fn runs(settings: str, servers: Option<ccsync.json.Json>) -> Vec<str> needs { std.sys.Fs } fails { ccsync.Fault } {
     let all: Set<str> = Set.new()
     if ccsync.disk.exists(settings) {
         match (try ccsync.json.parse(ccsync.disk.read_text(settings)?, settings)) {
             .Ok(doc) => { all = ccsync.restore.commands_in(doc) }
-            // Vouched for like any command, so a broken file from a sync still needs approval.
-            .Err(_) => { let _ = all.insert("settings.json: could not be parsed, so what it runs is unknown") }
+            .Err(_) => { let _ = all.insert(UNREADABLE.clone()) }
         }
     }
     let out: Vec<str> = []
@@ -219,7 +221,8 @@ pub fn unvetted(p: ccsync.paths.Places, c: ccsync.config.Config, name: str) -> V
         for x in list.items { vouched.push(x.text.clone()) }
     }
     for x in store_runs(p, c, name)? {
-        if !live.contains(x) && !vouched.contains(x) { out.push(x.clone()) }
+        // Nothing can vouch for a file that can't be read: a later sync may have brought another.
+        if x == UNREADABLE || (!live.contains(x) && !vouched.contains(x)) { out.push(x.clone()) }
     }
     out.sort()
     out.dedup()

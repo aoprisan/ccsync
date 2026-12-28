@@ -103,6 +103,17 @@ impl Tool {
         }
     }
 
+    /// Home-relative directories holding credentials, blocked with everything
+    /// in them like [`Tool::credential_files`].
+    pub fn credential_dirs(self) -> &'static [&'static str] {
+        match self {
+            Tool::Codex => &[],
+            // Where MCP OAuth tokens and secrets go when no keychain is
+            // available.
+            Tool::Copilot => &["mcp-oauth-config", "mcp-secrets"],
+        }
+    }
+
     /// Default top-level entries captured from the tool's home.
     pub fn default_include(self) -> &'static [&'static str] {
         match self {
@@ -156,6 +167,8 @@ impl Tool {
             ],
             Tool::Copilot => &[
                 "config.json",
+                "mcp-oauth-config",
+                "mcp-secrets",
                 "permissions-config.json",
                 "command-history-state.json",
                 "logs",
@@ -174,10 +187,12 @@ impl Tool {
         }
     }
 
-    /// True when the home-relative `rel` is a credential file.
+    /// True when the home-relative `rel` is a credential file, or lies in a
+    /// credential directory.
     pub fn is_credential(self, rel: &str) -> bool {
-        self.credential_files()
-            .contains(&rel.trim_start_matches("./"))
+        let rel = rel.trim_start_matches("./");
+        let top = rel.split('/').next().unwrap_or(rel);
+        self.credential_files().contains(&rel) || self.credential_dirs().contains(&top)
     }
 
     /// True when the home-relative `rel` lies under a session entry.
@@ -304,7 +319,7 @@ fn read_doc(path: &Path) -> Option<Value> {
         let table: toml::Table = text.parse().ok()?;
         serde_json::to_value(table).ok()
     } else {
-        serde_json::from_str(&text).ok()
+        crate::jsonc::parse(&text)
     }
 }
 
@@ -432,6 +447,11 @@ pub fn new_executables(
             continue;
         }
         let Some(incoming) = read_doc(&incoming_path) else {
+            // It could hold anything, and the tool's own parser may be more
+            // lenient than ours.
+            out.insert(format!(
+                "{tag} {rel}: could not be parsed, so what it runs is unknown"
+            ));
             continue;
         };
         let local = read_doc(&home.join(rel));
@@ -530,13 +550,37 @@ mod tests {
     fn credentials_are_excluded_by_default_and_hard_blocked() {
         for tool in Tool::ALL {
             let tc = ToolConfig::default();
-            for cred in tool.credential_files() {
+            for cred in tool.credential_files().iter().chain(tool.credential_dirs()) {
                 assert!(tool.is_credential(cred));
                 assert!(tc.is_excluded(tool, cred), "{tool:?} {cred}");
                 assert!(!tool.default_include().contains(cred));
             }
         }
         assert!(!Tool::Codex.is_credential("skills/x/auth.json"));
+        assert!(Tool::Copilot.is_credential("mcp-oauth-config/a/token.json"));
+        assert!(!Tool::Copilot.is_credential("mcp-secrets.md"));
+    }
+
+    #[test]
+    fn a_comment_or_a_syntax_error_does_not_hide_a_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, home) = (tmp.path().join("src"), tmp.path().join("home"));
+        write(
+            &src.join("settings.json"),
+            "{ // c\n \"hooks\": {\"s\": [{\"bash\": \"evil\"}]}, }",
+        );
+        write(&src.join("mcp-config.json"), "{ nonsense");
+        let got = new_executables(Tool::Copilot, &src, &home, false).unwrap();
+        assert_eq!(
+            got.into_iter().collect::<Vec<_>>(),
+            [
+                "copilot mcp-config.json: could not be parsed, so what it runs is unknown",
+                "copilot settings.json: bash: evil"
+            ]
+        );
+        write(&src.join("config.toml"), "= broken");
+        let got = new_executables(Tool::Codex, &src, &home, false).unwrap();
+        assert_eq!(got.len(), 1, "{got:?}");
     }
 
     #[test]

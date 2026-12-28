@@ -210,12 +210,12 @@ pub fn top_of(rel: str) -> str {
     rel[..at].clone()
 }
 
-/// Deep-merges one JSON file into another. If either side isn't valid JSON there is nothing to
-/// merge, and the snapshot's file replaces the local one like any other.
+/// Deep-merges one JSON file into another. Comments are read but not kept. If either side isn't
+/// valid there is nothing to merge, and the snapshot's file replaces the local one like any other.
 pub fn merge_file(from: str, to: str) needs { std.sys.Fs } fails { ccsync.Fault } {
     let merged = try {
-        let mine = ccsync.json.parse(ccsync.disk.read_text(to)?, to)?
-        mine.merge(ccsync.json.parse(ccsync.disk.read_text(from)?, from)?)
+        let mine = ccsync.json.parse_commented(ccsync.disk.read_text(to)?, to)?
+        mine.merge(ccsync.json.parse_commented(ccsync.disk.read_text(from)?, from)?)
         mine.pretty()
     } catch {
         ccsync.Fault { .. } => { ccsync.disk.copy_file(from, to)?; return }

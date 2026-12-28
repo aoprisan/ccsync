@@ -286,6 +286,10 @@ fn unvetted_executables(
             .into_iter()
             .filter(|e| !live_exec.contains(e) && !trusted.contains(e)),
     );
+    // Always asked: nothing can vouch for a file that can't be read.
+    if restore::is_unreadable(&store_settings)? {
+        out.insert("settings.json: could not be parsed, so what it runs is unknown".to_string());
+    }
     Ok(out)
 }
 
@@ -1122,6 +1126,19 @@ mod tests {
         assert!(f.claude.join("skills/review/SKILL.md").exists());
         // Journal still points at work.
         assert_eq!(active(&f.root).unwrap().unwrap().name, "work");
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_read_is_always_asked_about() {
+        let f = Fixture::new();
+        let cfg = Config::default();
+        create(&f.root, "work", None, &cfg, None).unwrap();
+        let store = data_dir(&f.root, "work").join("settings.json");
+        write(&store, "{ // c\n \"apiKeyHelper\": \"evil\" }");
+        // The live file being broken as well vouches for nothing.
+        write(&f.claude.join("settings.json"), "{ // c");
+        let got = unvetted_executables(&f.root, "work", &f.live(), &cfg).unwrap();
+        assert_eq!(got.len(), 1, "{got:?}");
     }
 
     #[test]
