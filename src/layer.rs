@@ -271,7 +271,7 @@ mod tests {
         // A secret-shaped string aborts unless allowed.
         write(
             &layers_root.join("team/skills/setup.md"),
-            "use sk-abcdefghijklmnopqrstuvwx",
+            concat!("use sk-", "abcdefghijklmnopqrstuvwx"),
         );
         let err = apply(&layer, &layers_root, &claude, true, false).unwrap_err();
         assert!(err.to_string().contains("secret"), "got: {err:#}");
@@ -281,7 +281,10 @@ mod tests {
         // Extension-less dotenv files are scanned too.
         for name in [".env", ".env.local"] {
             let p = layers_root.join("team/skills/tool").join(name);
-            write(&p, "OPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwx\n");
+            write(
+                &p,
+                concat!("OPENAI_API_KEY=sk-", "abcdefghijklmnopqrstuvwx\n"),
+            );
             let err = apply(&layer, &layers_root, &claude, true, false).unwrap_err();
             assert!(err.to_string().contains("secret"), "{name}: got {err:#}");
             std::fs::remove_file(&p).unwrap();

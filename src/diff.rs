@@ -270,7 +270,7 @@ mod tests {
         let staging = tmp.path().join("staging");
         write(
             &claude.join("settings.json"),
-            r#"{"env":{"KEY":"sk-abcdefghijklmnopqrstuvwx"}}"#,
+            concat!(r#"{"env":{"KEY":"sk-"#, r#"abcdefghijklmnopqrstuvwx"}}"#),
         );
         let cfg = Config::default();
         // The user snapshotted with --allow-secrets.

@@ -556,6 +556,30 @@ check("service stop: ends it", f"stopped ccsync daemon (pid {pid})" in out and n
 write(cfg(home) / "daemon.pid", str(os.getpid()))
 out = run(BLOOD, home, "service", "stop", **env)
 check("service stop: never signals somebody else's process", "not a ccsync process" in out, out)
+# What the launchd agent runs: the passphrase and the home come from the file, not the environment.
+for i, tool in enumerate((RUST, BLOOD)):
+    home = ROOT / f"twin/env{i}"
+    service_home(home / "real")
+    file = home / "service.env"
+    write(file, f"# note\nexport HOME='{home}/real'\nCCSYNC_PASSPHRASE='p $w'\n")
+    p = subprocess.Popen([tool, "daemon", "--env-file", str(file)], env={"HOME": str(home), "PATH": os.environ["PATH"]},
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, cwd=home)
+    made, deadline = [], time.time() + 40
+    while not made and p.poll() is None and time.time() < deadline:
+        time.sleep(0.1)
+        made = list((cfg(home / "real") / "backups").glob("*.age"))
+    p.terminate()
+    err = p.communicate()[1]
+    check(f"daemon --env-file: {Path(tool).parent.name}'s reads its passphrase and home there", len(made) == 1, err)
+    run(BLOOD if tool == RUST else RUST, home / "real", "import", str(made[0]), CCSYNC_PASSPHRASE="p $w")
+said = []
+for tool in (RUST, BLOOD):
+    write(file, "CCSYNC_PASSPHRASE=$(touch pwned)hunter2\n")
+    refused = run(tool, home, "daemon", "--env-file", str(file), ok=False)
+    write(file, "")
+    said.append((refused, re.sub(r"\[ccsync .*?\]", "", run(tool, home, "daemon", "--env-file", str(home / "none")))))
+check("daemon --env-file: runs nothing in it, and it may be missing",
+      said[0] == said[1] and "line 1" in said[0][0] and "hunter2" not in said[0][0] and not (home / "pwned").exists(), said)
 off = ROOT / "twin/off"
 off.mkdir()
 outs = [[re.sub(r"\[ccsync .*?\]", "", run(t, off, *a)) for a in (("daemon",), ("service", "start"))] for t in (RUST, BLOOD)]

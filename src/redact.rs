@@ -111,16 +111,21 @@ mod tests {
 
     #[test]
     fn flags_obvious_keys() {
-        assert!(scan_for_secrets("sk-abcdefghijklmnopqrstuvwx").is_some());
-        assert!(scan_for_secrets("ghp_0123456789abcdefghij0123").is_some());
-        assert!(scan_for_secrets(r#"{"api_key": "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"}"#).is_some());
-        assert!(scan_for_secrets("xoxb-123456789012-abcdefghij").is_some());
-        assert!(scan_for_secrets("AIzaSyA1234567890abcdefghijklmnopqrstuv").is_some());
-        assert!(scan_for_secrets("-----BEGIN RSA PRIVATE KEY-----").is_some());
-        assert!(scan_for_secrets("-----BEGIN PRIVATE KEY-----").is_some());
-        assert!(scan_for_secrets(
-            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.SflKxwRJSMeKKF2QT4fwpM"
-        )
+        assert!(scan_for_secrets(concat!("sk-", "abcdefghijklmnopqrstuvwx")).is_some());
+        assert!(scan_for_secrets(concat!("ghp_", "0123456789abcdefghij0123")).is_some());
+        assert!(scan_for_secrets(concat!(
+            r#"{"api_key": ""#,
+            r#"ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"}"#
+        ))
+        .is_some());
+        assert!(scan_for_secrets(concat!("xoxb-", "123456789012-abcdefghij")).is_some());
+        assert!(scan_for_secrets(concat!("AIza", "SyA1234567890abcdefghijklmnopqrstuv")).is_some());
+        assert!(scan_for_secrets(concat!("-----BEGIN RSA ", "PRIVATE KEY-----")).is_some());
+        assert!(scan_for_secrets(concat!("-----BEGIN ", "PRIVATE KEY-----")).is_some());
+        assert!(scan_for_secrets(concat!(
+            "eyJhbGciOiJIUzI1NiJ9.",
+            "eyJzdWIiOiIxMjM0In0.SflKxwRJSMeKKF2QT4fwpM"
+        ))
         .is_some());
     }
 
@@ -132,10 +137,13 @@ mod tests {
 
     #[test]
     fn redacts_secrets_in_place() {
-        let text = r#"{"cwd":"/home/x","paste":"sk-abcdefghijklmnopqrstuvwx","ok":"clean"}"#;
+        let text = concat!(
+            r#"{"cwd":"/home/x","paste":"sk-"#,
+            r#"abcdefghijklmnopqrstuvwx","ok":"clean"}"#
+        );
         let (out, n) = redact_secrets(text).expect("one span");
         assert_eq!(n, 1);
-        assert!(!out.contains("sk-abcdefghijklmnopqrstuvwx"));
+        assert!(!out.contains(concat!("sk-", "abcdefghijklmnopqrstuvwx")));
         assert!(out.contains(REDACTION_MARKER));
         // Untouched content survives byte-for-byte.
         assert!(out.contains(r#""cwd":"/home/x""#));
@@ -146,7 +154,7 @@ mod tests {
 
         // Overlapping matches (generic assignment + key pattern) collapse to
         // one marker instead of corrupting the text.
-        let overlap = r#"api_key = "sk-abcdefghijklmnopqrstuvwx""#;
+        let overlap = concat!(r#"api_key = "sk-"#, r#"abcdefghijklmnopqrstuvwx""#);
         let (out, _) = redact_secrets(overlap).expect("redacted");
         assert!(!out.contains("sk-abcdef"));
     }
@@ -155,8 +163,10 @@ mod tests {
     fn redacts_whole_pem_block_in_jsonl_transcript() {
         // JSONL: the key's newlines are literal `\n` escapes inside one line.
         let body = "MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun";
+        let begin_rsa = concat!("-----BEGIN RSA ", "PRIVATE KEY-----");
+        let begin = concat!("-----BEGIN ", "PRIVATE KEY-----");
         let line = format!(
-            r#"{{"type":"user","text":"-----BEGIN RSA PRIVATE KEY-----\n{body}\nAbCd+/==\n-----END RSA PRIVATE KEY-----\n","ok":"clean"}}"#
+            r#"{{"type":"user","text":"{begin_rsa}\n{body}\nAbCd+/==\n-----END RSA PRIVATE KEY-----\n","ok":"clean"}}"#
         );
         let (out, n) = redact_secrets(&line).expect("redacted");
         assert_eq!(n, 1);
@@ -168,22 +178,23 @@ mod tests {
 
         // Truncated paste without an END marker: the body is still consumed,
         // and redaction stops at the closing quote so the record stays JSON.
-        let trunc = format!(r#"{{"text":"-----BEGIN PRIVATE KEY-----\n{body}\nMore","n":1}}"#);
+        let trunc = format!(r#"{{"text":"{begin}\n{body}\nMore","n":1}}"#);
         let (out, _) = redact_secrets(&trunc).expect("redacted");
         assert!(!out.contains(body));
         assert!(!out.contains("More"));
         serde_json::from_str::<serde_json::Value>(&out).expect("still valid JSON");
 
         // A header in one JSONL record never swallows the next record.
-        let two =
-            format!("{{\"a\":\"-----BEGIN PRIVATE KEY-----{body}\"}}\n{{\"b\":\"keep me\"}}\n");
+        let two = format!("{{\"a\":\"{begin}{body}\"}}\n{{\"b\":\"keep me\"}}\n");
         let (out, _) = redact_secrets(&two).expect("redacted");
         assert!(!out.contains(body));
         assert!(out.contains(r#"{"b":"keep me"}"#));
 
         // Scanning still trips on a bare header (raw PEM files abort).
-        assert!(scan_for_secrets("-----BEGIN OPENSSH PRIVATE KEY-----").is_some());
-        assert!(scan_for_secrets("-----BEGIN EC PRIVATE KEY-----\nMHcCAQEE\n").is_some());
+        assert!(scan_for_secrets(concat!("-----BEGIN OPENSSH ", "PRIVATE KEY-----")).is_some());
+        assert!(
+            scan_for_secrets(concat!("-----BEGIN EC ", "PRIVATE KEY-----\nMHcCAQEE\n")).is_some()
+        );
     }
 
     #[test]

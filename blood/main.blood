@@ -114,7 +114,10 @@ enum Cli {
     /// Copy this program into a bin directory on your PATH
     Install {}
     /// Run the background backup loop in the foreground
-    Daemon {}
+    Daemon {
+        @cli.Command(help: "Read variables such as CCSYNC_PASSPHRASE from this file first (KEY=value lines; it may be missing)", value_name: "FILE")
+        env_file: Option<str>,
+    }
     /// Manage the background service (systemd user unit or launchd agent)
     Service { action: ServiceAction }
 }
@@ -208,6 +211,11 @@ pub fn main() -> u8 {
 }
 
 priv fn run(command: Cli) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } fails { Fault } {
+    // Before anything reads the environment: the file may set CLAUDE_CONFIG_DIR.
+    if command is .Daemon { env_file: .Some(file) } {
+        let patch = ccsync.service.env_patch(file)?
+        provide { std.sys.Env.Overlay(move patch) } { return daemon()? }
+    }
     let p = ccsync.paths.Places.from_env()?
     let c = ccsync.config.load(p.config())?
     match command {
@@ -264,10 +272,7 @@ priv fn run(command: Cli) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sy
             provide { std.sys.Env.Snapshot } { ccsync.screen.run(p, c)? }
         }
         .Install {} => ccsync.installer.run(p.home)?,
-        .Daemon {} => {
-            if c.service.enabled { pin(p, c) }
-            ccsync.service.run(p, c)?
-        }
+        .Daemon { .. } => daemon()?,
         .Service { action } => match action {
             .Install {} => ccsync.service.install(p, c)?,
             .Uninstall {} => ccsync.service.uninstall(p)?,
@@ -280,6 +285,13 @@ priv fn run(command: Cli) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sy
 
 /// Records this machine's id the first time anything publishes, so that a hostname change later
 /// doesn't start a second history. A config that can't be written only means trying again.
+priv fn daemon() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Fault } {
+    let p = ccsync.paths.Places.from_env()?
+    let c = ccsync.config.load(p.config())?
+    if c.service.enabled { pin(p, c) }
+    ccsync.service.run(p, c)?
+}
+
 priv fn pin(p: ccsync.paths.Places, c: ccsync.config.Config) needs { std.sys.Fs, std.sys.Stdio } {
     if c.machine_id is .Some(_) { return }
     match (try ccsync.config.set_key(p.config(), "machine_id", c.machine)) {

@@ -55,6 +55,93 @@ priv fn log(msg: str) needs { std.sys.Clock, std.sys.Stdio } fails { ccsync.Faul
     ccsync.say("[ccsync ${std.time.format_civil(now(), "%Y-%m-%dT%H:%M:%S")}] $msg")?
 }
 
+// ---- Its environment file
+
+/// What an environment file sets. A missing file is fine: it is optional.
+pub fn env_patch(path: str) -> std.sys.EnvPatch needs { std.sys.Fs } fails { ccsync.Fault } {
+    let patch = std.sys.EnvPatch.new()
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return move patch
+        std.sys.IoError { kind, .. } => fail ccsync.disk.io_fault("reading", path, kind)
+    }
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail ccsync.fault("reading $path: not valid UTF-8") }
+    let vars = env_vars(text) catch { ccsync.Fault { msg, .. } => fail ccsync.fault("in $path: $msg") }
+    for (key, value) in vars {
+        patch = std.sys.EnvPatch.set(move patch, key, value) catch { std.Malformed { .. } => fail ccsync.fault("in $path: $key can't be set") }
+    }
+    move patch
+}
+
+/// The variables an environment file sets: `KEY=value` lines, with an optional `export`, blank
+/// lines and `#` comments. The file is data and never runs. Its format is the part of shell syntax
+/// where a shell would give the same values; anything a shell would expand, split or run is
+/// refused, because taking it literally could silently change a passphrase. Errors name the line
+/// only, since its text may be a secret.
+pub fn env_vars(text: str) -> Vec<(str, str)> fails { ccsync.Fault } {
+    let vars: Vec<(str, str)> = []
+    let n: u64 = 0
+    for whole in text.split("\n") {
+        n += 1
+        let line: str = whole.trim().clone()
+        if line.len() == 0 || line.starts_with("#") { continue }
+        if line.starts_with("export ") { line = line["export ".len()..].trim().clone() }
+        let at = line.find("=") ?? { fail ccsync.fault("line $n: expected KEY=value") }
+        if !is_env_name(line[..at]) { fail ccsync.fault("line $n: expected KEY=value") }
+        let raw = line[at + 1..].clone()
+        let value = match move env_value(raw) {
+            .Some(v) => v,
+            .None => fail ccsync.fault("line $n: put the value in single quotes; it is not run through a shell"),
+        }
+        vars.push((line[..at].clone(), value))
+    }
+    vars
+}
+
+priv fn is_env_name(s: str) -> bool {
+    let first = true
+    for c in s.chars() {
+        let letter = c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !letter && (first || c < '0' || c > '9') { return false }
+        first = false
+    }
+    !first
+}
+
+/// One value without its quotes, or `.None` if a shell would do more with it.
+priv fn env_value(raw: str) -> Option<str> {
+    for c in raw.chars() {
+        if c < 32 || (c >= 127 && c < 160) { return .None }
+    }
+    let quoted = raw.len() >= 2
+    if quoted && raw.starts_with("'") && raw.ends_with("'") {
+        let inner = raw[1..raw.len() - 1]
+        return if inner.contains("'") { .None } else { .Some(inner.clone()) }
+    }
+    if quoted && raw.starts_with("\"") && raw.ends_with("\"") {
+        let out = ""
+        let escaped = false
+        for c in raw[1..raw.len() - 1].chars() {
+            let special = c == '"' || c == '$' || c == '`'
+            if escaped {
+                if !special && c != '\\' { out.push("\\") }
+                out.push_char(c)
+                escaped = false
+            } else if special {
+                return .None
+            } else if c == '\\' {
+                escaped = true
+            } else {
+                out.push_char(c)
+            }
+        }
+        return if escaped { .None } else { .Some(out) }
+    }
+    for bad in [" ", "'", "\"", "\\", "$$", "`", "&", "|", ";", "<", ">", "(", ")", ":~"] {
+        if raw.contains(bad) { return .None }
+    }
+    if raw.starts_with("~") { .None } else { .Some(raw.clone()) }
+}
+
 // ---- The platform's service manager
 
 /// The systemd user unit. The `-` lets `service.env` be missing; it is where the passphrase goes,
@@ -80,12 +167,12 @@ priv fn printable(path: str) fails { ccsync.Fault } {
     }
 }
 
-/// The launchd agent. launchd has no environment file, so a shell reads it first. The paths are
-/// arguments of the script and never part of its text, so no path can break out of its quoting.
+/// The launchd agent. launchd has no environment file, so the daemon reads it itself
+/// ([[env_patch]]). Each path is an argument of its own, and no shell is involved.
 pub fn plist(exe: str, env_file: str, home: str) -> str fails { ccsync.Fault } {
     let log = std.path.join(home, "Library/Logs/ccsync.log")
     let args = ""
-    for a in ["/bin/sh", "-c", r#"if [ -f "$1" ]; then set -a; . "$1"; set +a; fi; exec "$2" daemon"#, "ccsync-launchd", env_file.clone(), exe.clone()] {
+    for a in [exe.clone(), "daemon", "--env-file", env_file.clone()] {
         printable(a)?
         args.push("\t\t<string>${escape(a)}</string>\n")
     }
@@ -149,7 +236,7 @@ pub fn install(p: ccsync.paths.Places, c: ccsync.config.Config) needs { std.sys.
     }
     let env = p.service_env()
     if c.service.archive {
-        ccsync.say("note: archive backups need CCSYNC_PASSPHRASE, which the service does NOT\n      inherit from your shell. The installed unit sources $env\n      — create it with:\n        printf 'CCSYNC_PASSPHRASE=your-passphrase\\n' > $env && chmod 600 $env")?
+        ccsync.say("note: archive backups need CCSYNC_PASSPHRASE, which the service does NOT\n      inherit from your shell. The installed unit reads $env\n      — create it with:\n        printf 'CCSYNC_PASSPHRASE=your-passphrase\\n' > $env && chmod 600 $env")?
     } else {
         ccsync.say("note: git push relies on your SSH keys / credential helper, which a background\n      service may not have. Prefer an HTTPS remote with a stored credential, or ensure\n      the agent can reach your key.")?
     }

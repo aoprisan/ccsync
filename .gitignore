@@ -1,3 +1,5 @@
 /target
+# Blood's build cache and packages.
+.blood/
 # Encrypted snapshot archives produced by `ccsync export`.
 *.tar.gz.age

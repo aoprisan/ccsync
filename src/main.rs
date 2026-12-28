@@ -67,6 +67,13 @@ fn main() {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
+    // Before anything reads the environment: the file may set CLAUDE_CONFIG_DIR.
+    if let Command::Daemon {
+        env_file: Some(file),
+    } = &cli.command
+    {
+        service::load_env_file(file)?;
+    }
     let config_path = paths::config_file()?;
     // `[machines.<id>]` overrides are folded in here for every command; code
     // that persists config must reload from disk first (see cmd_push).
@@ -144,7 +151,7 @@ fn run() -> Result<()> {
             pin_machine_id(&config_path, &config);
             tui::run(&config)
         }
-        Command::Daemon => {
+        Command::Daemon { .. } => {
             if config.service.enabled {
                 pin_machine_id(&config_path, &config);
             }

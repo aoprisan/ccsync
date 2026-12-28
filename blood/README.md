@@ -1,6 +1,6 @@
 # ccsync in Blood
 
-A port of ccsync to [Blood](https://blood-lang.org) 0.0.23. It has every command of the Rust version
+A port of ccsync to [Blood](https://blood-lang.org) 0.0.25. It has every command of the Rust version
 and reads and writes the same config, staging directory, manifest, profile store, archives and sync
 repo, so machines can mix the two. It is a program of its own: it needs `git` for syncing, and
 nothing from the Rust version.

@@ -174,7 +174,12 @@ pub enum Command {
     /// Snapshots ~/.claude on the configured interval and publishes each one to
     /// the `[service]` destination. Normally started by the installed OS
     /// service rather than invoked by hand.
-    Daemon,
+    Daemon {
+        /// Read variables such as CCSYNC_PASSPHRASE from this file first
+        /// (KEY=value lines; the file may be missing)
+        #[arg(long, value_name = "FILE")]
+        env_file: Option<PathBuf>,
+    },
 
     /// Manage the OS background service (systemd user unit / launchd agent).
     Service {
