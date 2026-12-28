@@ -7,8 +7,8 @@ pub const NAME: str = "manifest.json"
 
 pub const VERSION: u64 = 1
 
-/// The on-disk formats are the Rust ccsync 0.1.0's; the suffix says which build wrote one.
-pub const TOOL_VERSION: str = "0.1.0-blood"
+/// The on-disk formats are the Rust ccsync 0.1.1's; the suffix says which build wrote one.
+pub const TOOL_VERSION: str = "0.1.1-blood"
 
 @derive(Eq, Show, std.Json)
 pub struct FileEntry {

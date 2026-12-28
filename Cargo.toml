@@ -3,7 +3,7 @@
 # published as `claude-sync`, but the installed command stays `ccsync` (the
 # daemon's process identity check relies on that name).
 name = "claude-sync"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Sync and back up Claude Code settings, sessions, and memory across machines"
 license = "MIT"
