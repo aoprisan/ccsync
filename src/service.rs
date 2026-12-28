@@ -50,6 +50,87 @@ pub fn run_once(config: &Config) -> Result<String> {
     }
 }
 
+/// Put the variables of an environment file into this process's environment, so
+/// that everything after it, `git` included, sees them. A missing file is fine:
+/// it is optional. Call this before any thread starts.
+pub fn load_env_file(path: &Path) -> Result<()> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    for (key, value) in parse_env_file(&text).with_context(|| format!("in {}", path.display()))? {
+        std::env::set_var(key, value);
+    }
+    Ok(())
+}
+
+/// The variables an environment file sets: `KEY=value` lines, with an optional
+/// `export`, blank lines and `#` comments.
+///
+/// The file is data and never runs. Its format is the part of shell syntax
+/// where a shell would give the same values; anything a shell would expand,
+/// split or run is refused, because taking it literally could silently change
+/// a passphrase. Errors name the line only, since its text may be a secret.
+fn parse_env_file(text: &str) -> Result<Vec<(String, String)>> {
+    let mut vars = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line).trim_start();
+        let (key, raw) = line
+            .split_once('=')
+            .filter(|(key, _)| is_env_name(key))
+            .with_context(|| format!("line {}: expected KEY=value", i + 1))?;
+        let value = env_value(raw).with_context(|| {
+            format!(
+                "line {}: put the value in single quotes; it is not run through a shell",
+                i + 1
+            )
+        })?;
+        vars.push((key.to_string(), value));
+    }
+    Ok(vars)
+}
+
+fn is_env_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with(|c: char| c.is_ascii_digit())
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// One value without its quotes, or `None` if a shell would do more with it.
+fn env_value(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let quoted = |q: char| raw.strip_prefix(q)?.strip_suffix(q);
+    if let Some(inner) = quoted('\'') {
+        return (!inner.contains('\'')).then(|| inner.to_string());
+    }
+    if let Some(inner) = quoted('"') {
+        let mut out = String::new();
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' | '$' | '`' => return None,
+                '\\' => match chars.next()? {
+                    e @ ('"' | '$' | '`' | '\\') => out.push(e),
+                    other => out.extend(['\\', other]),
+                },
+                c => out.push(c),
+            }
+        }
+        return Some(out);
+    }
+    let plain = !raw.contains(|c: char| c.is_whitespace() || "'\"\\$`&|;<>()".contains(c))
+        && !raw.starts_with('~')
+        && !raw.contains(":~");
+    plain.then(|| raw.to_string())
+}
+
 /// Run the background loop in the foreground until the process is terminated.
 ///
 /// Per-tick errors are logged and swallowed so a transient failure (offline
@@ -120,7 +201,7 @@ fn warn_about_secrets(service: &ServiceConfig) {
                 .unwrap_or_else(|_| "<config>/ccsync/service.env".into());
             println!(
                 "note: archive backups need CCSYNC_PASSPHRASE, which the service does NOT\n      \
-                 inherit from your shell. The installed unit sources {env}\n      \
+                 inherit from your shell. The installed unit reads {env}\n      \
                  — create it with:\n        \
                  printf 'CCSYNC_PASSPHRASE=your-passphrase\\n' > {env} && chmod 600 {env}"
             );
@@ -292,10 +373,10 @@ fn report_unit_status() -> Result<()> {
 
 /// Render the launchd agent plist that runs `ccsync daemon`.
 ///
-/// launchd has no EnvironmentFile equivalent, so the agent runs through
-/// `/bin/sh`, sourcing the optional service.env (secrets like
-/// `CCSYNC_PASSPHRASE`) before exec'ing the daemon. ThrottleInterval keeps a
-/// crash-looping daemon from restarting on launchd's 10s floor.
+/// launchd has no EnvironmentFile equivalent, so the daemon reads the optional
+/// service.env (secrets like `CCSYNC_PASSPHRASE`) itself, see
+/// [`load_env_file`]. ThrottleInterval keeps a crash-looping daemon from
+/// restarting on launchd's 10s floor.
 #[cfg(target_os = "macos")]
 pub fn launchd_plist(exec_path: &Path) -> Result<String> {
     let home = dirs::home_dir().context("locating the home directory")?;
@@ -305,21 +386,16 @@ pub fn launchd_plist(exec_path: &Path) -> Result<String> {
 /// The plist body behind [`launchd_plist`], with every location passed in so
 /// it is testable on any platform.
 ///
-/// The paths never appear inside the `sh -c` script: they ride as positional
-/// arguments (`$1`, `$2`), so no path can break out of the shell quoting, and
-/// every string is XML-escaped so none can break out of the plist.
+/// No shell is involved: each path is an argument of its own, and every string
+/// is XML-escaped so none can break out of the plist.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn render_launchd_plist(exec_path: &Path, env_file: &Path, home: &Path) -> Result<String> {
-    const SCRIPT: &str = r#"if [ -f "$1" ]; then set -a; . "$1"; set +a; fi; exec "$2" daemon"#;
     let log = home.join("Library").join("Logs").join("ccsync.log");
     let args = [
-        "/bin/sh".to_string(),
-        "-c".to_string(),
-        SCRIPT.to_string(),
-        // `$0` for the script: the name it reports errors under.
-        "ccsync-launchd".to_string(),
-        unit_path_str(env_file)?,
         unit_path_str(exec_path)?,
+        "daemon".to_string(),
+        "--env-file".to_string(),
+        unit_path_str(env_file)?,
     ];
     let args: String = args
         .iter()
@@ -862,6 +938,60 @@ mod tests {
     }
 
     #[test]
+    fn env_file_values_are_data() {
+        let text = "\n# note\nA=plain/+=#x\n export B='it is $HOME `x`'\r\nC=\"a \\\"b\\\" \\$c \\n\"\nD=\nA=last\n";
+        let vars = parse_env_file(text).unwrap();
+        let vars: Vec<_> = vars.iter().map(|(k, v)| (&k[..], &v[..])).collect();
+        assert_eq!(
+            vars,
+            [
+                ("A", "plain/+=#x"),
+                ("B", "it is $HOME `x`"),
+                ("C", "a \"b\" $c \\n"),
+                ("D", ""),
+                ("A", "last"),
+            ]
+        );
+    }
+
+    #[test]
+    fn env_file_refuses_what_a_shell_would_run_or_expand() {
+        for line in [
+            "touch pwned",
+            "A=$(touch pwned)",
+            "A=`id`",
+            "A=$HOME",
+            "A=\"$HOME\"",
+            "A=~/x",
+            "A=/a:~/b",
+            "A=x; id",
+            "A=hunter2 # note",
+            "A= hunter2",
+            "A='a'b'",
+            "A='",
+            "A=\"a\\\"",
+            "A=a\\ b",
+            "A='a\tb'",
+            "1A=x",
+            "A B=x",
+            "=x",
+        ] {
+            let err = parse_env_file(&format!("OK=1\n{line}\n")).expect_err(line);
+            let err = format!("{err:#}");
+            assert!(err.contains("line 2"), "{line}: {err}");
+            assert!(!err.contains("hunter2"), "a value leaked: {err}");
+        }
+    }
+
+    #[test]
+    fn a_missing_env_file_is_fine() {
+        let tmp = tempfile::tempdir().unwrap();
+        load_env_file(&tmp.path().join("none")).unwrap();
+        // Unreadable is not the same as missing.
+        assert!(load_env_file(tmp.path()).is_err());
+    }
+
+    #[test]
     fn launchd_plist_runs_daemon() {
         let plist = render_launchd_plist(
             Path::new("/usr/local/bin/ccsync"),
@@ -870,7 +1000,10 @@ mod tests {
         )
         .unwrap();
         assert!(plist.contains("<string>/usr/local/bin/ccsync</string>"));
-        assert!(plist.contains("exec &quot;$2&quot; daemon</string>"));
+        assert!(plist.contains(
+            "\t\t<string>daemon</string>\n\t\t<string>--env-file</string>\n\t\t<string>/Users/u/Library/Application Support/ccsync/service.env</string>\n"
+        ));
+        assert!(!plist.contains("/bin/sh"));
         assert!(plist.contains("com.ccsync.daemon"));
         assert!(plist.contains("<string>/Users/u/Library/Logs/ccsync.log</string>"));
     }
@@ -884,14 +1017,12 @@ mod tests {
             Path::new("/Users/a&b"),
         )
         .unwrap();
-        // XML-escaped, and passed as its own argument rather than spliced
-        // into the shell script.
+        // XML-escaped, and passed as its own argument.
         assert!(plist.contains(
             "<string>/Users/u/it&apos;s &lt;odd&gt; &amp; &quot;quoted&quot;/$(touch pwned)/ccsync</string>"
         ));
         assert!(plist.contains("<string>/Users/u/env&apos;file</string>"));
         assert!(plist.contains("<string>/Users/a&amp;b/Library/Logs/ccsync.log</string>"));
-        assert!(!plist.contains("touch pwned)/ccsync&apos;"));
         // A newline would still be one argument, but refuse it for symmetry
         // with the systemd unit.
         assert!(

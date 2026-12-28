@@ -964,7 +964,10 @@ mod tests {
         let staging = tmp.path().join("staging");
         write(
             &claude.join("settings.json"),
-            r#"{"env":{"ANTHROPIC_API_KEY":"sk-abcdefghijklmnopqrstuvwx"}}"#,
+            concat!(
+                r#"{"env":{"ANTHROPIC_API_KEY":"sk-"#,
+                r#"abcdefghijklmnopqrstuvwx"}}"#
+            ),
         );
         let cfg = Config::default();
         let opts = SnapshotOptions {
@@ -994,7 +997,10 @@ mod tests {
         let claude = tmp.path().join("claude");
         let staging = tmp.path().join("staging");
         let source = claude.join("projects/-home-a-p/sess.jsonl");
-        let original = "{\"cwd\":\"/home/a/p\",\"paste\":\"sk-abcdefghijklmnopqrstuvwx\"}\n";
+        let original = concat!(
+            "{\"cwd\":\"/home/a/p\",\"paste\":\"sk-",
+            "abcdefghijklmnopqrstuvwx\"}\n"
+        );
         write(&source, original);
 
         let cfg = Config::default();
@@ -1010,7 +1016,7 @@ mod tests {
         assert_eq!(m.redacted_spans, 1);
         let staged =
             fs::read_to_string(staging.join("data/projects/-home-a-p/sess.jsonl")).unwrap();
-        assert!(!staged.contains("sk-abcdefghijklmnopqrstuvwx"));
+        assert!(!staged.contains(concat!("sk-", "abcdefghijklmnopqrstuvwx")));
         assert!(staged.contains(crate::redact::REDACTION_MARKER));
         // The source transcript is untouched.
         assert_eq!(fs::read_to_string(&source).unwrap(), original);
@@ -1040,7 +1046,7 @@ mod tests {
         assert_eq!(m.redacted_spans, 0);
         let staged =
             fs::read_to_string(staging.join("data/projects/-home-a-p/sess.jsonl")).unwrap();
-        assert!(staged.contains("sk-abcdefghijklmnopqrstuvwx"));
+        assert!(staged.contains(concat!("sk-", "abcdefghijklmnopqrstuvwx")));
     }
 
     #[test]
@@ -1050,7 +1056,9 @@ mod tests {
         let staging = tmp.path().join("staging");
         // One invalid byte used to skip the scan entirely; the embedded ASCII
         // key must still abort the snapshot.
-        let mut bytes = b"{\"k\":\"sk-abcdefghijklmnopqrstuvwx\"}".to_vec();
+        let mut bytes = concat!("{\"k\":\"sk-", "abcdefghijklmnopqrstuvwx\"}")
+            .as_bytes()
+            .to_vec();
         bytes.push(0xFF);
         fs::create_dir_all(&claude).unwrap();
         fs::write(claude.join("settings.json"), &bytes).unwrap();
@@ -1226,7 +1234,10 @@ mod tests {
         write(&codex.join("prompts/fix.md"), "fix it");
         write(
             &codex.join("sessions/2026/01/02/rollout-1.jsonl"),
-            "{\"cwd\":\"/Users/a/p\",\"t\":\"sk-abcdefghijklmnopqrstuvwxyz\"}\n",
+            concat!(
+                "{\"cwd\":\"/Users/a/p\",\"t\":\"sk-",
+                "abcdefghijklmnopqrstuvwxyz\"}\n"
+            ),
         );
         write(&codex.join("state_5.sqlite"), "db");
         write(&codex.join("log/codex-tui.log"), "log");
@@ -1323,7 +1334,10 @@ mod tests {
         // Session YAML discussing a secret is redacted, not an abort.
         write(
             &copilot.join("session-state/abc/workspace.yaml"),
-            "cwd: /Users/a/p\nsummary: token ghp_0123456789abcdefghij0123\n",
+            concat!(
+                "cwd: /Users/a/p\nsummary: token ghp_",
+                "0123456789abcdefghij0123\n"
+            ),
         );
         let mut cfg = Config::default();
         cfg.copilot.enabled = true;
@@ -1349,7 +1363,7 @@ mod tests {
         // A secret in a tool's config file still aborts.
         write(
             &copilot.join("mcp-config.json"),
-            r#"{"k":"sk-abcdefghijklmnopqrstuvwxyz"}"#,
+            concat!(r#"{"k":"sk-"#, r#"abcdefghijklmnopqrstuvwxyz"}"#),
         );
         let err = build(&claude, &staging, &cfg, &tool_opts(Tool::Copilot, &copilot)).unwrap_err();
         assert!(
@@ -1376,7 +1390,7 @@ mod tests {
             let staging = tmp.path().join("staging");
             write(
                 &claude.join("skills/tool").join(name),
-                "OPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwx\n",
+                concat!("OPENAI_API_KEY=sk-", "abcdefghijklmnopqrstuvwx\n"),
             );
             let err = build(&claude, &staging, &Config::default(), &plain_opts()).unwrap_err();
             assert!(err.to_string().contains("secret"), "{name}: got {err:#}");

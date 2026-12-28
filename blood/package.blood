@@ -1,7 +1,7 @@
 Package {
     name: "ccsync"
     version: "0.1.0"
-    toolchain: "0.0.23"
+    toolchain: "0.0.25"
     entry: "ccsync.main"
     // `std.os.Libc`, for the terminal interface; ccsync declares no C symbols of its own.
     ffi: Ffi {}

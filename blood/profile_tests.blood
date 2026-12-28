@@ -163,7 +163,24 @@ test "service files take paths literally or refuse them" {
     assert (try ccsync.service.unit("/a\nExecStart=/evil", "/e")).is_err()
     let l = ccsync.service.plist("/a & b/<c>'\"", "/e", "/h")?
     assert l.contains("<string>/a &amp; b/&lt;c&gt;&apos;&quot;</string>")
+    assert l.contains("<string>daemon</string>\n\t\t<string>--env-file</string>\n\t\t<string>/e</string>\n")
+    assert !l.contains("/bin/sh")
     assert (try ccsync.service.plist("/a", "/e\n", "/h")).is_err()
+}
+
+test "an environment file is data" {
+    let vars = ccsync.service.env_vars("\n# note\nA=plain/+=#x\n export B='it is $$HOME `x`'\r\nC=\"a \\\"b\\\" \\$$c \\n\"\nD=\nA=last\n")?
+    let shown = ""
+    for (key, value) in vars { shown.push("$key<$value>") }
+    assert shown == "A<plain/+=#x>B<it is $$HOME `x`>C<a \"b\" $$c \\n>D<>A<last>"
+}
+
+test "an environment file can't run or expand anything" {
+    for line in ["touch pwned", "A=$$(touch pwned)", "A=`id`", "A=$$HOME", "A=\"$$HOME\"", "A=~/x", "A=/a:~/b", "A=x; id", "A=hunter2 # note", "A= hunter2", "A='a'b'", "A='", "A=\"a\\\"", "A=a\\ b", "A='a\tb'", "1A=x", "A B=x", "=x"] {
+        let msg = message(try { let _ = ccsync.service.env_vars("OK=1\n$line\n")? })
+        assert msg.contains("line 2")
+        assert !msg.contains("hunter2")
+    }
 }
 
 test "a pidfile is claimed once, and a stale one is cleared" {

@@ -171,8 +171,9 @@ snapshot ──> (git push | archive create) ──> [transport] ──> (git pu
 - **`service.rs`** — `daemon` (foreground loop; stages into its own
   `daemon-staging` dir so a tick never clobbers a pulled snapshot) + `service install/uninstall/
   start/stop/status`. `install` writes a systemd user unit / launchd agent
-  (both source `<config>/ccsync/service.env` for secrets; paths are escaped
-  for unit syntax / passed as `sh` positional args, never spliced into a script); `start` runs
+  (systemd reads `<config>/ccsync/service.env` for secrets, the launchd agent
+  runs `daemon --env-file`, which parses it as data and never through a shell;
+  paths are escaped for unit syntax / XML); `start` runs
   detached with an atomically-claimed pidfile, and stop/status verify the PID
   is really a ccsync process before trusting it. Pure orchestration over
   `snapshot`/`git`/`archive` — keep transport logic out of here.
@@ -188,7 +189,7 @@ snapshot ──> (git push | archive create) ──> [transport] ──> (git pu
 
 ## Blood port (`blood/`)
 
-A port of every command to Blood 0.0.23; see `blood/README.md`. It shares the config, staging,
+A port of every command to Blood 0.0.25; see `blood/README.md`. It shares the config, staging,
 manifest, profile store, archive and repo formats, and the invariants above apply to it too. Its
 modules mirror `src/`, except that `screen.blood` is the TUI, `installer.blood` is `install`, and
 `age.blood`/`scrypt.blood` replace the `age` crate. When you change a command, a format, a secret

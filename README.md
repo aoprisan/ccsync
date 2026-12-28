@@ -297,12 +297,16 @@ Each tick builds a sanitized snapshot and publishes it to `destination`:
 **Things to know:**
 
 - **Secrets aren't inherited by the service.** A systemd user unit / launchd
-  agent does not see your shell environment. The installed unit sources
+  agent does not see your shell environment. The installed unit reads
   `<config>/ccsync/service.env` (optional, create it with mode 600), so the
-  `archive` destination works by putting `CCSYNC_PASSPHRASE=...` there; the
+  `archive` destination works by putting `CCSYNC_PASSPHRASE='...'` there; the
   `git` destination needs SSH keys / a credential helper the agent can reach
   (an HTTPS remote with a stored credential is simplest). `install` prints the
-  exact command; ccsync never writes your secret itself.
+  exact command; ccsync never writes your secret itself. On macOS the daemon
+  reads the file itself (`ccsync daemon --env-file`): `KEY=value` lines, with
+  the value in single quotes if it has spaces or shell characters. It is never
+  run as a script, so `$HOME` or `$(...)` in it is an error. If you installed
+  the agent with an earlier version, run `ccsync service install` again.
 - **`allow_secrets = false` (default) makes a tick fail closed** — if a config
   file looks like it contains a secret the snapshot aborts and the error is
   logged; the daemon keeps running and retries next interval.
