@@ -3,7 +3,7 @@ namespace ccsync
 
 /// Sync and back up Claude Code settings, sessions, and memory across machines
 @derive(cli.Command)
-@cli.Command(name: "ccsync", version: "0.1.0-blood")
+@cli.Command(name: "ccsync", version: "0.1.1-blood")
 enum Cli {
     /// Write a default config file, or set the remote in an existing one
     Init {
