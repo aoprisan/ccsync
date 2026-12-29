@@ -150,23 +150,23 @@ pub fn State.receive(mut s: State, move msg: Msg) -> bool {
 /// Solarized (https://ethanschoonover.com/solarized/): the accents are the same on both grounds.
 @derive(Copy)
 priv struct Palette {
-    ground: tui.Color
-    text: tui.Color
-    dim: tui.Color
-    title: tui.Color
-    accent: tui.Color = tui.Color.hex(0x2aa198)
-    error: tui.Color = tui.Color.hex(0xdc322f)
+    ground: ui.tokens.PackedColor
+    text: ui.tokens.PackedColor
+    dim: ui.tokens.PackedColor
+    title: ui.tokens.PackedColor
+    accent: ui.tokens.PackedColor = ui.tokens.PackedColor.hex(0x2aa198)
+    error: ui.tokens.PackedColor = ui.tokens.PackedColor.hex(0xdc322f)
 }
 
 priv fn palette(light: bool) -> Palette {
     if light {
-        return Palette { ground: tui.Color.hex(0xfdf6e3), text: tui.Color.hex(0x657b83), dim: tui.Color.hex(0x93a1a1), title: tui.Color.hex(0x586e75) }
+        return Palette { ground: ui.tokens.PackedColor.hex(0xfdf6e3), text: ui.tokens.PackedColor.hex(0x657b83), dim: ui.tokens.PackedColor.hex(0x93a1a1), title: ui.tokens.PackedColor.hex(0x586e75) }
     }
-    Palette { ground: tui.Color.hex(0x002b36), text: tui.Color.hex(0x839496), dim: tui.Color.hex(0x586e75), title: tui.Color.hex(0x93a1a1) }
+    Palette { ground: ui.tokens.PackedColor.hex(0x002b36), text: ui.tokens.PackedColor.hex(0x839496), dim: ui.tokens.PackedColor.hex(0x586e75), title: ui.tokens.PackedColor.hex(0x93a1a1) }
 }
 
-priv fn color_of(k: ccsync.backups.Kind) -> tui.Color {
-    tui.Color.hex(match k {
+priv fn color_of(k: ccsync.backups.Kind) -> ui.tokens.PackedColor {
+    ui.tokens.PackedColor.hex(match k {
         .Staged => 0xb58900,
         .Git => 0x859900,
         .Archive => 0xd33682,
@@ -180,12 +180,12 @@ priv fn panel(c: Palette, height: tui.Sizing) -> tui.Box {
 
 /// One line. Names, commit messages and errors come from elsewhere, so none is ever trusted not to
 /// hold terminal escapes.
-priv fn line(mut v: tui.View<Msg>, s: str, color: tui.Color, bold: bool = false) {
+priv fn line(mut v: tui.View<Msg>, s: str, color: ui.tokens.PackedColor, bold: bool = false) {
     v.text_untrusted(s, tui.TextOptions { foreground: color, bold, width: .Fill })
 }
 
 /// Text that may be longer than the window is wide.
-priv fn prose(mut v: tui.View<Msg>, text: str, color: tui.Color) {
+priv fn prose(mut v: tui.View<Msg>, text: str, color: ui.tokens.PackedColor) {
     for l in text.lines() { v.text_untrusted(l, tui.TextOptions { foreground: color, width: .Fill, wrap: true, height: .Hug }) }
 }
 
