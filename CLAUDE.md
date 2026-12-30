@@ -193,7 +193,7 @@ snapshot ──> (git push | archive create) ──> [transport] ──> (git pu
 
 ## Blood port (`blood/`)
 
-A port of every command to Blood 0.0.26; see `blood/README.md`. It shares the config, staging,
+A port of every command to Blood 0.0.27; see `blood/README.md`. It shares the config, staging,
 manifest, profile store, archive and repo formats, and the invariants above apply to it too. Its
 modules mirror `src/`, except that `screen.blood` is the TUI, `installer.blood` is `install`, and
 `age.blood`/`scrypt.blood` replace the `age` crate. When you change a command, a format, a secret
